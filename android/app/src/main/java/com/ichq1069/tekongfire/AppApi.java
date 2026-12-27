@@ -632,7 +632,6 @@ public class AppApi {
             mr.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
             mr.setAudioEncoder(MediaRecorder.AudioEncoder.AAC);
             mr.setAudioSamplingRate(44100);
-            mr.setAudioBitRate(64000);
             mr.setAudioChannels(1);
             mr.setOutputFile(f.getAbsolutePath());
             mr.prepare();
