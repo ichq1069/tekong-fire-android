@@ -16,7 +16,8 @@ const ST = {
   curId: null, curMeta: null, proj: null, baseRev: null,
   dirty: false, saving: false, saveTimer: null, savedAt: 0,
   drawPage: 'plan', drawCache: {}, drawLoadingFor: null, zoom: 1,
-  modal: false, photoModalId: null, viewerSeq: 0, viewerPending: {}, lastLanSig: ''
+  modal: false, photoModalId: null, viewerSeq: 0, viewerPending: {}, lastLanSig: '',
+  sketch: null, thumbs: {}, kpAudio: null, kpRecording: false, kpRecTimer: null, kpRecStartedAt: 0
 };
 
 /* ------------------------------ 基础工具 ------------------------------ */
@@ -70,6 +71,10 @@ function openModal(html, opts){
   }
 }
 function closeModal(result){
+  if (ST.kpRecording) {
+    ST.kpRecording = false; stopKpTimer();
+    try { api('recordStop', { discard: true }).catch(() => {}); } catch (e) {}
+  }
   ST.modal = false;
   $('modalRoot').innerHTML = '';
   const r = modalResolve; modalResolve = null;
@@ -116,12 +121,14 @@ function conflictDialog(res){
 
 /* ------------------------------ 项目 JSON 辅助 ------------------------------ */
 function ensureMobile(p){
-  if (!p) return { unit: '', address: '', fireTime: '', investigator: '', notes: '', photos: [] };
+  if (!p) return { unit: '', address: '', fireTime: '', investigator: '', notes: '', photos: [], sketches: [], keyPoints: [] };
   p.appMeta = (p.appMeta && typeof p.appMeta === 'object') ? p.appMeta : {};
   let m = p.appMeta.mobile;
   if (!m || typeof m !== 'object') m = p.appMeta.mobile = {};
   ['unit', 'address', 'fireTime', 'investigator', 'notes'].forEach(k => { if (typeof m[k] !== 'string') m[k] = ''; });
   if (!Array.isArray(m.photos)) m.photos = [];
+  if (!Array.isArray(m.sketches)) m.sketches = [];
+  if (!Array.isArray(m.keyPoints)) m.keyPoints = [];
   return m;
 }
 function getEvents(p){ const tl = p && p.timeline; return (tl && Array.isArray(tl.events)) ? tl.events.filter(e => e && typeof e === 'object') : []; }
@@ -254,6 +261,7 @@ function render(){
 async function goHome(){
   await flushSave();
   ST.view = 'home'; ST.curId = null; ST.curMeta = null; ST.proj = null; ST.tab = 'overview'; ST.dirty = false; ST.saving = false;
+  ST.sketch = null; ST.thumbs = {}; ST.kpAudio = null; ST.kpRecording = false; stopKpTimer();
   render(); window.scrollTo(0, 0);
   await loadProjects(); render();
   refreshLan(false);
@@ -278,6 +286,7 @@ async function openProject(id){
   ST.baseRev = r.shared ? (r.shareRev || 0) : null;
   ST.dirty = false; ST.saving = false; ST.savedAt = r.updatedAt || 0;
   ST.drawCache = {}; ST.drawLoadingFor = null; ST.drawPage = 'plan'; ST.tab = 'overview'; ST.view = 'project';
+  ST.sketch = null; ST.thumbs = {}; ST.kpAudio = null; ST.kpRecording = false; stopKpTimer();
   render(); window.scrollTo(0, 0);
 }
 async function switchTab(tab){
@@ -329,11 +338,13 @@ function homeHtml(){
 /* ------------------------------ 项目页 ------------------------------ */
 function projectHtml(){
   const p = ST.proj || {}; const m = ensureMobile(p);
-  const events = getEvents(p); const photos = m.photos || [];
-  const tabs = [['overview', '概况'], ['draw', '图纸'], ['timeline', '时间线' + (events.length ? ' ' + events.length : '')], ['photos', '照片' + (photos.length ? ' ' + photos.length : '')], ['export', '导出']];
+  const events = getEvents(p); const photos = m.photos || []; const sketches = m.sketches || []; const keyPoints = m.keyPoints || [];
+  const tabs = [['overview', '概况'], ['draw', '图纸'], ['sketch', '草图' + (sketches.length ? ' ' + sketches.length : '')], ['keypoints', '关键点' + (keyPoints.length ? ' ' + keyPoints.length : '')], ['timeline', '时间线' + (events.length ? ' ' + events.length : '')], ['photos', '照片' + (photos.length ? ' ' + photos.length : '')], ['export', '导出']];
   const tabHtml = '<div class="seg-tabs">' + tabs.map(([k, label]) => '<button type="button" class="' + (ST.tab === k ? 'active' : '') + '" data-act="tab" data-tab="' + k + '">' + label + '</button>').join('') + '</div>';
   let body = '';
   if (ST.tab === 'draw') body = drawHtml(p);
+  else if (ST.tab === 'sketch') body = sketchHtml(m, sketches);
+  else if (ST.tab === 'keypoints') body = keyPointsHtml(m, keyPoints);
   else if (ST.tab === 'timeline') body = timelineHtml(events);
   else if (ST.tab === 'photos') body = photosHtml(photos);
   else if (ST.tab === 'export') body = exportHtml(p, m);
@@ -352,6 +363,8 @@ function overviewHtml(p, m, events){
   chips.push('<span class="chip">图纸对象 ' + ((plan.objects || []).length) + ' / ' + ((map.objects || []).length) + '</span>');
   chips.push('<span class="chip">时间线 ' + events.length + ' 条</span>');
   chips.push('<span class="chip">照片 ' + ((m.photos || []).length) + ' 张</span>');
+  chips.push('<span class="chip">草图 ' + ((m.sketches || []).length) + ' 张</span>');
+  chips.push('<span class="chip">关键点 ' + ((m.keyPoints || []).length) + ' 条</span>');
   const st = p.stats;
   if (st && Array.isArray(st.households)) {
     let b = 0, e = 0;
@@ -373,7 +386,7 @@ function overviewHtml(p, m, events){
     field('现场备注', '<textarea class="textarea" data-field="notes" rows="5" placeholder="现场情况、初步判断、待办事项…">' + esc(m.notes || '') + '</textarea>') +
     '</div>' +
     '<div class="card"><div class="card-title">项目内容概览</div><div class="chips">' + chips.join('') + '</div>' +
-    '<p class="hint">平面图 / 方位图绘制、损失统计表、询问与勘验笔录的编辑请在电脑端完成；本机可预览图纸、编辑时间线与现场照片，修改会随项目回传到电脑端。</p></div>' +
+    '<p class="hint">平面图 / 方位图绘制、损失统计表、询问与勘验笔录的编辑请在电脑端完成；本机可预览图纸，记录时间线、现场照片、现场草图（手绘 + 文字标注）与现场勘验关键点（文字 / 录音 / 语音转文字），修改会随项目回传到电脑端作为绘图与笔录的数据支撑。</p></div>' +
     (src ? '<div class="card lan-source-card"><div class="card-title">局域网来源</div><div class="kv"><span>来源设备</span><b>' + esc(src.peerName || '') + '</b></div><div class="kv"><span>共享项目</span><b>' + esc(src.shareName || '') + '</b></div><div class="kv"><span>基准版本</span><b>第 ' + esc(src.rev || 0) + ' 版</b></div></div>' : '') +
     '<div class="danger-zone"><button type="button" class="btn danger-ghost" data-act="delete-project">删除该项目</button></div>';
 }
@@ -563,27 +576,474 @@ async function deletePhotoFlow(){
   render(); await flushSave(true); toast('已删除照片');
 }
 
+/* ------------------------------ 现场草图（手绘 + 文字标注） ------------------------------ */
+const SKETCH_W = 1200, SKETCH_H = 900;
+const SKETCH_COLORS = [['#1c2430', '黑'], ['#c62f2f', '红'], ['#e08a00', '橙'], ['#1f5fbf', '蓝'], ['#1f8f5c', '绿']];
+const SKETCH_WIDTHS = [['0.005', '细'], ['0.009', '中'], ['0.016', '粗']];
+
+function sketchStrokes(sk){ return (sk && Array.isArray(sk.strokes)) ? sk.strokes : []; }
+function drawSketchPath(ctx, stroke, W, H){
+  const pts = stroke.pts || [];
+  if (pts.length < 2) return;
+  const isErase = stroke.t === 'e';
+  const lw = Math.max(1, (isErase ? (stroke.w || 0.055) : (stroke.w || 0.009)) * W);
+  ctx.save();
+  ctx.globalCompositeOperation = isErase ? 'destination-out' : 'source-over';
+  ctx.strokeStyle = stroke.c || '#1c2430';
+  ctx.fillStyle = stroke.c || '#1c2430';
+  ctx.lineWidth = lw; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  if (pts.length === 2) {
+    ctx.beginPath(); ctx.arc(pts[0] * W, pts[1] * H, lw / 2, 0, Math.PI * 2); ctx.fill(); ctx.restore(); return;
+  }
+  ctx.beginPath(); ctx.moveTo(pts[0] * W, pts[1] * H);
+  for (let i = 2; i + 1 < pts.length; i += 2) ctx.lineTo(pts[i] * W, pts[i + 1] * H);
+  ctx.stroke(); ctx.restore();
+}
+function drawSketchLayer(ctx, sk, W, H){
+  const strokes = sketchStrokes(sk);
+  for (let i = 0; i < strokes.length; i++) {
+    const s = strokes[i]; if (!s) continue;
+    if (s.t === 't') {
+      const fs = Math.max(10, (s.s || 0.05) * W);
+      ctx.save(); ctx.fillStyle = s.c || '#c62f2f';
+      ctx.font = '700 ' + fs + 'px "PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif';
+      ctx.textBaseline = 'top';
+      ctx.fillText(String(s.text || ''), (s.x || 0) * W, (s.y || 0) * H);
+      ctx.restore();
+    } else {
+      drawSketchPath(ctx, s, W, H);
+    }
+  }
+}
+function sketchToDataUrl(sk, w, h){
+  const W = w || SKETCH_W, H = h || SKETCH_H;
+  const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
+  const ctx = cv.getContext('2d');
+  ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, W, H);
+  const step = W / 24;
+  ctx.lineWidth = Math.max(1, W / 1200);
+  ctx.strokeStyle = '#edf0f4';
+  for (let x = step; x < W; x += step) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
+  for (let y = step; y < H; y += step) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
+  ctx.strokeStyle = '#dde3ea';
+  for (let x = step * 6; x < W; x += step * 6) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
+  for (let y = step * 6; y < H; y += step * 6) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
+  const layer = document.createElement('canvas'); layer.width = W; layer.height = H;
+  drawSketchLayer(layer.getContext('2d'), sk, W, H);
+  ctx.drawImage(layer, 0, 0);
+  return cv.toDataURL('image/png');
+}
+function sketchThumb(sk){
+  const key = (sk && sk.id || '') + '@' + (sk && sk.updatedAt || 0) + '@' + sketchStrokes(sk).length;
+  if (ST.thumbs[key]) return ST.thumbs[key];
+  let url = '';
+  try { url = sketchToDataUrl(sk, 480, 360); } catch (e) { url = ''; }
+  ST.thumbs[key] = url;
+  return url;
+}
+function findSketch(id){ const m = ensureMobile(ST.proj); return (m.sketches || []).find(x => x && x.id === id) || null; }
+function sketchHtml(m, sketches){
+  const cards = sketches.length ? sketches.map(sk => {
+    let th = '';
+    try { th = sketchThumb(sk); } catch (e) { th = ''; }
+    const n = sketchStrokes(sk).length;
+    return '<div class="card sketch-card">' +
+      '<div class="sketch-thumb" data-act="sketch-edit" data-id="' + esc(sk.id) + '">' + (th ? '<img src="' + th + '" alt="">' : '<span class="muted small">空白草图<br>点击开始绘制</span>') + '</div>' +
+      '<div class="sketch-info"><b>' + esc(sk.name || '现场草图') + '</b><span class="muted small">' + esc(fmtShort(sk.updatedAt || sk.createdAt)) + ' · ' + n + ' 笔</span></div>' +
+      '<div class="sketch-acts"><button type="button" class="btn small primary" data-act="sketch-edit" data-id="' + esc(sk.id) + '">绘制</button>' +
+      '<button type="button" class="btn small" data-act="sketch-png" data-id="' + esc(sk.id) + '">导出 PNG</button>' +
+      '<button type="button" class="btn small danger-ghost" data-act="sketch-del" data-id="' + esc(sk.id) + '">删除</button></div></div>';
+  }).join('') : '<div class="empty small"><div class="empty-ico">✏️</div><div class="empty-title">还没有现场草图</div><div class="empty-sub">在现场用手机快速绘制房间轮廓、门窗、起火点与物品位置，并添加文字标注，作为回电脑端正式绘制平面图 / 方位图和写勘验笔录的参考。</div></div>';
+  return '<div class="list-head"><span class="muted">共 ' + sketches.length + ' 张 · 可绘制 / 标注 / 导出</span><button type="button" class="btn primary small" data-act="sketch-new">＋ 新建草图</button></div>' +
+    '<div class="sketch-list">' + cards + '</div>' +
+    '<p class="hint">草图以矢量笔迹保存在项目 appMeta.mobile.sketches 中（随 .fsp 与局域网共享回传电脑端），记录报告中也会附带草图图片。回到电脑端后可按草图绘制正式平面图 / 方位图，并在勘验笔录中引用草图与关键点。</p>';
+}
+async function newSketchFlow(){
+  const m = ensureMobile(ST.proj);
+  const sk = { id: newLocalId('sk'), name: '现场草图 ' + ((m.sketches || []).length + 1), createdAt: Date.now(), updatedAt: Date.now(), w: SKETCH_W, h: SKETCH_H, strokes: [] };
+  m.sketches.push(sk);
+  ST.sketch = { id: sk.id, name: sk.name, strokes: [], redo: [], tool: 'pen', color: '#1c2430', width: 0.009, dirty: false };
+  openSketchEditor(sk.id);
+  await flushSave(true);
+}
+function openSketchEditor(id){
+  const sk = findSketch(id);
+  if (!sk) { toast('草图不存在', true); return; }
+  if (!ST.sketch || ST.sketch.id !== id) {
+    ST.sketch = { id: sk.id, name: sk.name || '现场草图', strokes: JSON.parse(JSON.stringify(sk.strokes || [])), redo: [], tool: 'pen', color: '#1c2430', width: 0.009, dirty: false };
+  }
+  renderSketchEditor();
+}
+function syncSketchName(){
+  const ed = ST.sketch; if (!ed) return;
+  const inp = $('sketchName'); if (inp) { const v = String(inp.value || '').trim(); if (v) ed.name = v; }
+}
+function renderSketchEditor(){
+  const ed = ST.sketch; if (!ed) return;
+  modalResolve = null;
+  const colorBtns = SKETCH_COLORS.map(c => '<button type="button" class="sk-chip' + (ed.color === c[0] ? ' active' : '') + '" data-act="sketch-color" data-color="' + c[0] + '"><i style="background:' + c[0] + '"></i>' + c[1] + '</button>').join('');
+  const widthBtns = SKETCH_WIDTHS.map(w => '<button type="button" class="sk-chip' + (Math.abs(ed.width - Number(w[0])) < 0.0005 ? ' active' : '') + '" data-act="sketch-width" data-width="' + w[0] + '">' + w[1] + '</button>').join('');
+  const tip = ed.tool === 'text' ? '点击画布放置文字标注' : (ed.tool === 'eraser' ? '在画布上涂抹擦除笔迹' : '在网格画布上用手指 / 触控笔绘制');
+  openModal('<div class="full-head sketch-head"><button type="button" class="btn small" data-act="sketch-close">关闭</button><span class="sketch-modal-title">' + esc(ed.name || '现场草图') + '</span><button type="button" class="btn small primary" data-act="sketch-save">保存</button></div>' +
+    '<div class="sketch-tools">' +
+      '<div class="sk-tool-row">' +
+        '<button type="button" class="sk-tool' + (ed.tool === 'pen' ? ' active' : '') + '" data-act="sketch-tool" data-tool="pen">✏️ 画笔</button>' +
+        '<button type="button" class="sk-tool' + (ed.tool === 'eraser' ? ' active' : '') + '" data-act="sketch-tool" data-tool="eraser">🧽 橡皮</button>' +
+        '<button type="button" class="sk-tool' + (ed.tool === 'text' ? ' active' : '') + '" data-act="sketch-tool" data-tool="text">T 文字</button>' +
+        '<button type="button" class="sk-tool" data-act="sketch-undo"' + (ed.strokes.length ? '' : ' disabled') + '>↶ 撤销</button>' +
+        '<button type="button" class="sk-tool" data-act="sketch-redo"' + (ed.redo.length ? '' : ' disabled') + '>↷ 重做</button>' +
+      '</div>' +
+      '<div class="sk-tool-row">' + colorBtns + '<span class="sk-sep"></span>' + widthBtns + '</div>' +
+      '<div class="sk-tool-row">' +
+        '<button type="button" class="sk-tool" data-act="sketch-clear">清空</button>' +
+        '<button type="button" class="sk-tool" data-act="sketch-export">导出 PNG</button>' +
+        '<span class="sk-tip">' + tip + '</span>' +
+      '</div>' +
+    '</div>' +
+    '<div class="sketch-body">' +
+      '<div class="sketch-stage"><canvas id="sketchCanvas" width="' + SKETCH_W + '" height="' + SKETCH_H + '"></canvas></div>' +
+      '<div class="sketch-name-row"><span class="muted small">草图名称</span><input id="sketchName" class="input" maxlength="40" value="' + esc(ed.name || '') + '" placeholder="如：客厅平面草图"></div>' +
+      '<p class="hint sketch-hint">选择「文字」后点击画布添加标注（如 起火点、门窗、方位、尺寸）；「保存」后随项目存储，可在记录报告与局域网共享中携带。</p>' +
+    '</div>', { focus: false, cls: 'full-modal sketch-modal' });
+  bindSketchCanvas();
+  liveRenderSketch();
+}
+let sketchRaf = 0;
+function requestSketchRedraw(){
+  if (sketchRaf) return;
+  sketchRaf = requestAnimationFrame(() => { sketchRaf = 0; liveRenderSketch(); });
+}
+function liveRenderSketch(){
+  const cv = $('sketchCanvas'); const ed = ST.sketch; if (!cv || !ed) return;
+  const ctx = cv.getContext('2d'); ctx.clearRect(0, 0, cv.width, cv.height);
+  drawSketchLayer(ctx, { strokes: ed.strokes || [] }, cv.width, cv.height);
+}
+function updateSketchToolbar(){
+  const ed = ST.sketch; if (!ed) return;
+  const ub = document.querySelector('.sketch-tools [data-act="sketch-undo"]'); if (ub) ub.disabled = !(ed.strokes || []).length;
+  const rb = document.querySelector('.sketch-tools [data-act="sketch-redo"]'); if (rb) rb.disabled = !(ed.redo || []).length;
+}
+function bindSketchCanvas(){
+  const cv = $('sketchCanvas'); const ed = ST.sketch; if (!cv || !ed) return;
+  let drawing = false, activeId = null, stroke = null;
+  function pos(e){
+    const r = cv.getBoundingClientRect();
+    let x = (e.clientX - r.left) / Math.max(1, r.width), y = (e.clientY - r.top) / Math.max(1, r.height);
+    x = Math.max(0, Math.min(1, x)); y = Math.max(0, Math.min(1, y));
+    return [Math.round(x * 10000) / 10000, Math.round(y * 10000) / 10000];
+  }
+  function addPoint(p){
+    if (!stroke) return;
+    const pts = stroke.pts; const n = pts.length;
+    if (n >= 2) { const dx = pts[n - 2] - p[0], dy = pts[n - 1] - p[1]; if (dx * dx + dy * dy < 0.000004) return; }
+    pts.push(p[0], p[1]);
+  }
+  cv.addEventListener('pointerdown', e => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.preventDefault();
+    syncSketchName();
+    const p = pos(e);
+    if (ed.tool === 'text') { openSketchTextPrompt(p[0], p[1]); return; }
+    drawing = true; activeId = e.pointerId;
+    try { cv.setPointerCapture(e.pointerId); } catch (err) {}
+    stroke = ed.tool === 'eraser' ? { t: 'e', w: 0.055, pts: [p[0], p[1]] } : { t: 'p', c: ed.color, w: ed.width, pts: [p[0], p[1]] };
+    ed.strokes.push(stroke); ed.redo = []; ed.dirty = true;
+    requestSketchRedraw();
+  });
+  cv.addEventListener('pointermove', e => {
+    if (!drawing || e.pointerId !== activeId || !stroke) return;
+    e.preventDefault();
+    let evs = [];
+    try { evs = (e.getCoalescedEvents && e.getCoalescedEvents()) || []; } catch (err) { evs = []; }
+    if (evs.length) evs.forEach(ev => addPoint(pos(ev))); else addPoint(pos(e));
+    requestSketchRedraw();
+  });
+  function end(e){
+    if (!drawing) return;
+    if (e && e.pointerId !== undefined && e.pointerId !== activeId) return;
+    drawing = false; activeId = null; stroke = null;
+    updateSketchToolbar();
+  }
+  cv.addEventListener('pointerup', end);
+  cv.addEventListener('pointercancel', end);
+  cv.addEventListener('lostpointercapture', end);
+}
+function openSketchTextPrompt(x, y){
+  const ed = ST.sketch; if (!ed) return;
+  syncSketchName();
+  promptBox('添加文字标注', '标注文字（如：起火点、客厅、门窗、北）', '', { placeholder: '输入文字' }).then(txt => {
+    if (!ST.sketch || ST.sketch.id !== ed.id) return;
+    const t = String(txt == null ? '' : txt).trim();
+    if (t) {
+      const s = Math.max(0.032, Math.min(0.075, 0.42 / Math.max(6, t.length)));
+      ed.strokes.push({ t: 't', x: Math.min(0.74, Math.max(0.02, x)), y: Math.min(0.92, Math.max(0.02, y)), text: t.slice(0, 40), c: ed.color || '#c62f2f', s: s });
+      ed.redo = []; ed.dirty = true;
+    }
+    if (ST.sketch) renderSketchEditor();
+  });
+}
+function sketchUndo(){
+  const ed = ST.sketch; if (!ed || !ed.strokes.length) return;
+  ed.redo.push(ed.strokes.pop()); ed.dirty = true; renderSketchEditor();
+}
+function sketchRedo(){
+  const ed = ST.sketch; if (!ed || !ed.redo.length) return;
+  ed.strokes.push(ed.redo.pop()); ed.dirty = true; renderSketchEditor();
+}
+async function clearSketchFlow(){
+  const ed = ST.sketch; if (!ed) return;
+  if (!ed.strokes.length) { toast('当前草图为空'); return; }
+  syncSketchName();
+  const ok = await confirmBox('清空草图', '确定清空当前草图的全部笔迹吗？可用「撤销」逐步恢复。', '清空', '取消');
+  if (!ok) { renderSketchEditor(); return; }
+  ed.redo = ed.strokes.slice().reverse().concat(ed.redo);
+  ed.strokes = []; ed.dirty = true;
+  renderSketchEditor();
+}
+async function saveSketchEditor(){
+  const ed = ST.sketch; if (!ed) return;
+  const sk = findSketch(ed.id);
+  if (!sk) { toast('草图不存在', true); ST.sketch = null; closeModal(null); return; }
+  const nm = (($('sketchName') && $('sketchName').value) || '').trim();
+  sk.name = nm || ed.name || sk.name || '现场草图';
+  sk.strokes = JSON.parse(JSON.stringify(ed.strokes || []));
+  sk.updatedAt = Date.now(); sk.w = SKETCH_W; sk.h = SKETCH_H;
+  ST.sketch = null; ST.thumbs = {};
+  closeModal(null);
+  render(); await flushSave(true);
+  toast('草图已保存');
+}
+async function closeSketchEditor(){
+  const ed = ST.sketch; if (!ed) { closeModal(null); return; }
+  syncSketchName();
+  if (ed.dirty) {
+    const ok = await confirmBox('放弃草图修改', '当前草图有未保存的修改，确定放弃并关闭吗？', '放弃修改', '继续编辑');
+    if (!ok) { renderSketchEditor(); return; }
+  }
+  ST.sketch = null;
+  closeModal(null);
+}
+async function saveSketchDataUrl(sk, name){
+  try {
+    const url = sketchToDataUrl(sk, 1600, 1200);
+    const base = safeFilename((ST.proj && ST.proj.projectName) || '项目');
+    const r = await api('saveFile', { filename: base + '_' + safeFilename(name || '现场草图') + '.png', mime: 'image/png', base64: url.split(',')[1] });
+    if (r && r.cancelled) return;
+    if (r && r.ok) toast('草图 PNG 已保存'); else toast('导出失败：' + ((r && r.error) || '未知错误'), true);
+  } catch (e) { toast('导出失败：' + errText(e), true); }
+}
+async function exportSketchById(id){
+  const sk = findSketch(id); if (!sk) { toast('草图不存在', true); return; }
+  await saveSketchDataUrl(sk, sk.name || '现场草图');
+}
+async function exportSketchEditorPng(){
+  const ed = ST.sketch; if (!ed) return;
+  syncSketchName();
+  await saveSketchDataUrl({ strokes: ed.strokes || [] }, ed.name || '现场草图');
+}
+async function deleteSketchFlow(id){
+  const sk = findSketch(id); if (!sk) return;
+  const ok = await confirmBox('删除草图', '确定删除草图「' + (sk.name || '现场草图') + '」吗？删除后无法恢复。', '删除', '取消');
+  if (!ok) return;
+  const m = ensureMobile(ST.proj); m.sketches = (m.sketches || []).filter(x => x.id !== id);
+  if (ST.sketch && ST.sketch.id === id) ST.sketch = null;
+  ST.thumbs = {}; render(); await flushSave(true); toast('已删除草图');
+}
+
+/* ------------------------------ 现场勘验关键点（文字 / 语音 / 语音转文字） ------------------------------ */
+const KP_CATS = ['起火点', '烟熏痕迹', '燃烧痕迹', '电气线路', '门窗状态', '物品位置', '人员活动', '其他'];
+function kpSorted(m){ return ((m && m.keyPoints) || []).filter(k => k && typeof k === 'object').slice().sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0)); }
+function fmtDur(ms){ const s = Math.max(0, Math.round((Number(ms) || 0) / 1000)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); }
+function kpAudioHtml(a){
+  if (!a || !a.dataUrl) return '';
+  return '<div class="kp-audio-preview"><audio controls preload="metadata" src="' + esc(a.dataUrl) + '"></audio><span class="muted small">已录语音 ' + fmtDur(a.durMs) + ' · ' + fmtBytes(a.size || 0) + '</span></div>';
+}
+function keyPointsHtml(m, keyPoints){
+  const list = kpSorted(m);
+  const items = list.length ? list.map((k, idx) => {
+    const cat = k.category || '其他';
+    const hasAudio = !!(k.audio && k.audio.dataUrl);
+    return '<div class="kp-item"><div class="kp-head"><span class="kp-idx">' + (idx + 1) + '</span><span class="kp-cat">' + esc(cat) + '</span>' +
+      (k.area ? '<span class="kp-area">' + esc(k.area) + '</span>' : '') +
+      '<span class="kp-time">' + esc(fmtShort(k.createdAt || k.updatedAt)) + '</span>' +
+      '<span class="kp-acts"><button type="button" class="mini-btn" data-act="kp-edit" data-id="' + esc(k.id) + '">改</button><button type="button" class="mini-btn danger" data-act="kp-del" data-id="' + esc(k.id) + '">删</button></span></div>' +
+      (k.text ? '<div class="kp-text">' + esc(k.text) + '</div>' : '') +
+      (hasAudio ? '<div class="kp-audio"><audio controls preload="none" src="' + esc(k.audio.dataUrl) + '"></audio><span class="muted small">语音 ' + fmtDur(k.audio.durMs) + '</span></div>' : '') +
+      '</div>';
+  }).join('') : '<div class="empty small"><div class="empty-ico">📍</div><div class="empty-title">还没有现场勘验关键点</div><div class="empty-sub">记录起火点、烟熏 / 燃烧痕迹、电气线路、门窗状态、物品位置等关键事实，支持文字输入、录音与语音转文字；回电脑端后用于绘制正式图纸和撰写勘验笔录。</div></div>';
+  return '<div class="list-head"><span class="muted">共 ' + list.length + ' 条 · 文字 / 语音 / 语音转文字</span><button type="button" class="btn primary small" data-act="kp-add">＋ 添加关键点</button></div>' +
+    (list.length ? '<div class="kp-toolbar"><button type="button" class="btn small" data-act="kp-digest">生成笔录要点</button><button type="button" class="btn small" data-act="kp-export-txt">导出要点 TXT</button></div>' : '') +
+    '<div class="kp-list">' + items + '</div>' +
+    '<p class="hint">关键点保存在项目 appMeta.mobile.keyPoints 中（文字与语音 dataUrl），随 .fsp、局域网共享回传电脑端，并写入记录报告；「生成笔录要点」可把全部关键点整理为可直接粘贴到勘验笔录 / 绘图说明的文字。</p>';
+}
+function stopKpTimer(){ if (ST.kpRecTimer) { clearInterval(ST.kpRecTimer); ST.kpRecTimer = null; } }
+function renderKpRecState(){
+  const btn = $('kpRecBtn'), tm = $('kpRecTime');
+  if (btn) { btn.textContent = ST.kpRecording ? '⏹ 停止录音' : '🎙 开始录音'; btn.classList.toggle('recording', !!ST.kpRecording); }
+  if (tm && ST.kpRecording) tm.textContent = '录音中 ' + fmtDur(Date.now() - ST.kpRecStartedAt);
+}
+function openKpModal(id){
+  const m = ensureMobile(ST.proj);
+  const k = id ? (m.keyPoints || []).find(x => x.id === id) : null;
+  ST.kpAudio = k && k.audio ? k.audio : null;
+  ST.kpRecording = false; stopKpTimer();
+  const cat = (k && k.category) || KP_CATS[0];
+  const opts = KP_CATS.map(c => '<option value="' + esc(c) + '"' + (c === cat ? ' selected' : '') + '>' + esc(c) + '</option>').join('');
+  modalResolve = null;
+  openModal(modalHead(k ? '编辑关键点' : '添加现场勘验关键点') +
+    '<div class="modal-body">' +
+      field('类别', '<select id="kpCat" class="input">' + opts + '</select>') +
+      field('位置 / 区域', '<input id="kpArea" class="input" maxlength="60" value="' + esc(k ? (k.area || '') : '') + '" placeholder="如：客厅东墙 / 北侧卧室门口">') +
+      field('关键点描述（可文字、录音或语音转文字）', '<textarea id="kpText" class="textarea" rows="4" placeholder="记录观察到的事实、位置、尺寸、状态等；可输入、录音或点「语音转文字」">' + esc(k ? (k.text || '') : '') + '</textarea>') +
+      '<div class="kp-voice-box"><div class="kp-voice-head"><b>语音记录 · 语音转文字</b><span id="kpRecTime" class="muted small"></span></div>' +
+        '<div class="kp-voice-btns"><button type="button" class="btn small" id="kpRecBtn" data-act="kp-rec">🎙 开始录音</button><button type="button" class="btn small" data-act="kp-stt">🗣 语音转文字</button><button type="button" class="btn small danger-ghost" id="kpRecClear" data-act="kp-rec-clear"' + (ST.kpAudio ? '' : ' style="display:none"') + '>删除语音</button></div>' +
+        '<div id="kpAudioBox">' + kpAudioHtml(ST.kpAudio) + '</div>' +
+        '<p class="hint">录音（m4a）保存在项目内，随 .fsp 与局域网共享回传电脑端；语音转文字调用手机系统语音识别，识别结果追加到描述中，可继续修改；设备没有语音识别服务时请直接输入文字或录音。</p>' +
+      '</div>' +
+    '</div>' +
+    modalFoot('<button type="button" class="btn" data-act="modal-close">取消</button><button type="button" class="btn primary" data-act="kp-save" data-id="' + esc(id || '') + '">保存</button>'), { focus: false });
+}
+async function toggleKpRecord(){
+  if (!ST.kpRecording) {
+    const r = await api('recordStart', {});
+    if (!r || !r.ok) { toast('无法开始录音：' + ((r && r.error) || '未知错误'), true); return; }
+    ST.kpRecording = true; ST.kpRecStartedAt = Date.now();
+    stopKpTimer(); ST.kpRecTimer = setInterval(renderKpRecState, 500);
+    renderKpRecState();
+    toast('开始录音，再次点击停止');
+  } else {
+    ST.kpRecording = false; stopKpTimer();
+    const btn = $('kpRecBtn'); if (btn) btn.textContent = '处理中…';
+    let r;
+    try { r = await api('recordStop', {}); } catch (e) { r = { ok: false, error: errText(e) }; }
+    if (!$('kpRecBtn')) return;
+    if (r && r.ok && r.audio) {
+      ST.kpAudio = r.audio; renderKpRecState();
+      const box = $('kpAudioBox'); if (box) box.innerHTML = kpAudioHtml(r.audio);
+      const clr = $('kpRecClear'); if (clr) clr.style.display = '';
+      const tm = $('kpRecTime'); if (tm) tm.textContent = '已录制 ' + fmtDur(r.audio.durMs);
+      toast('录音已保存，可点击试听');
+    } else {
+      renderKpRecState();
+      const tm = $('kpRecTime'); if (tm) tm.textContent = '';
+      toast('录音失败：' + ((r && r.error) || '未知错误'), true);
+    }
+  }
+}
+async function kpSpeechToText(){
+  if (ST.kpRecording) { toast('请先停止录音，再使用语音转文字', true); return; }
+  const btn = document.querySelector('[data-act="kp-stt"]');
+  if (btn) { btn.disabled = true; btn.textContent = '🎤 识别中…'; }
+  try {
+    const r = await api('speechToText', { language: 'zh-CN' });
+    if (r && r.ok && r.text) {
+      const ta = $('kpText');
+      if (ta) {
+        const cur = ta.value.trim(); const t = String(r.text).trim();
+        ta.value = cur ? (cur + (/[。；;，,、.\n]$/.test(cur) ? '' : '，') + t) : t;
+        try { ta.focus(); } catch (e) {}
+      }
+      toast('已识别：' + r.text);
+    } else if (!(r && r.cancelled)) {
+      toast('语音识别失败：' + ((r && r.error) || '未识别到内容'), true);
+    }
+  } catch (e) { toast('语音识别失败：' + errText(e), true); }
+  const b2 = document.querySelector('[data-act="kp-stt"]');
+  if (b2) { b2.disabled = false; b2.textContent = '🗣 语音转文字'; }
+}
+async function saveKpFromModal(id){
+  if (ST.kpRecording) { toast('正在录音，请先停止录音再保存', true); return; }
+  const area = (($('kpArea') && $('kpArea').value) || '').trim();
+  const category = ($('kpCat') && $('kpCat').value) || KP_CATS[0];
+  const text = (($('kpText') && $('kpText').value) || '').trim();
+  const audio = ST.kpAudio || null;
+  if (!text && !audio) { toast('请填写关键点描述，或录制语音', true); return; }
+  const m = ensureMobile(ST.proj); m.keyPoints = m.keyPoints || [];
+  if (id) {
+    const k = m.keyPoints.find(x => x.id === id);
+    if (k) { k.area = area; k.category = category; k.text = text; k.audio = audio; k.updatedAt = Date.now(); }
+  } else {
+    m.keyPoints.push({ id: newLocalId('kp'), area: area, category: category, text: text, audio: audio, createdAt: Date.now(), updatedAt: Date.now() });
+  }
+  ST.kpAudio = null;
+  closeModal(null); render(); await flushSave(true);
+  toast(id ? '关键点已更新' : '关键点已保存');
+}
+async function deleteKpFlow(id){
+  closeModal(null);
+  const ok = await confirmBox('删除关键点', '确定删除这条勘验关键点吗？（含语音）', '删除', '取消');
+  if (!ok) return;
+  const m = ensureMobile(ST.proj); m.keyPoints = (m.keyPoints || []).filter(x => x.id !== id);
+  render(); await flushSave(true); toast('已删除关键点');
+}
+function kpDigestText(){
+  const list = kpSorted(ensureMobile(ST.proj));
+  if (!list.length) return '';
+  const lines = [];
+  lines.push('现场勘验关键点（共 ' + list.length + ' 条）');
+  lines.push('项目：' + ((ST.proj && ST.proj.projectName) || '') + '　生成时间：' + fmtDateTime(Date.now()));
+  lines.push('');
+  let n = 0;
+  list.forEach(k => {
+    n++;
+    const head = '【' + (k.category || '其他') + '】' + (k.area ? '位置：' + k.area + '；' : '');
+    const txt = (k.text || '').replace(/\n+/g, ' ');
+    lines.push(n + '. ' + head + '说明：' + (txt || ('（仅有语音记录 ' + fmtDur(k.audio && k.audio.durMs) + '，请结合语音整理）')));
+  });
+  lines.push('');
+  lines.push('说明：以上关键点来自手机端「现场勘验关键点」记录，可用于绘制平面图 / 方位图及撰写勘验笔录时参考。');
+  return lines.join('\n');
+}
+function openKpDigestModal(){
+  const text = kpDigestText();
+  if (!text) { toast('还没有关键点记录', true); return; }
+  modalResolve = null;
+  openModal(modalHead('生成笔录 / 绘图要点') + '<div class="modal-body"><p class="hint">可直接复制粘贴到电脑端勘验笔录、绘图说明或报告备注中。</p><textarea id="kpDigestText" class="textarea" rows="12" readonly>' + esc(text) + '</textarea></div>' +
+    '<div class="modal-foot"><button type="button" class="btn" data-act="modal-close">关闭</button><button type="button" class="btn primary" data-act="kp-copy-digest">复制要点</button></div>', { focus: false });
+}
+async function copyKpDigest(){
+  const ta = $('kpDigestText'); const text = ta ? ta.value : kpDigestText();
+  const r = await api('copyText', { text: text });
+  if (r && r.ok) toast('已复制要点文本（' + text.split('\n').length + ' 行）'); else toast('复制失败', true);
+}
+async function exportKpTxt(){
+  const text = kpDigestText(); if (!text) { toast('还没有关键点记录', true); return; }
+  try {
+    const base = safeFilename((ST.proj && ST.proj.projectName) || '项目');
+    const r = await api('saveFile', { filename: base + '_现场勘验关键点.txt', mime: 'text/plain', text: text });
+    if (r && r.cancelled) return;
+    if (r && r.ok) toast('已导出关键点 TXT'); else toast('导出失败：' + ((r && r.error) || '未知错误'), true);
+  } catch (e) { toast('导出失败：' + errText(e), true); }
+}
+
 /* ------------------------------ 导出 / 报告 ------------------------------ */
 function buildReportHtml(){
   const p = ST.proj || {}; const m = ensureMobile(p);
-  const evs = getEvents(p); const photos = m.photos || [];
+  const evs = getEvents(p); const photos = m.photos || []; const sketches = m.sketches || []; const keyPoints = kpSorted(m);
   const rows = evs.map((ev, i) => '<tr><td>' + (i + 1) + '</td><td>' + esc(fmtTimeline(ev.time)) + '</td><td>' + esc(ev.content || '').replace(/\n/g, '<br>') + '</td><td>' + esc(ev.source || '') + '</td></tr>').join('');
   const photoHtml = photos.map(ph => '<figure><img src="' + ph.dataUrl + '" alt=""><figcaption>' + esc(ph.caption || ph.name || '') + '</figcaption></figure>').join('');
+  let sketchHtml = '';
+  try {
+    sketchHtml = sketches.map(sk => '<figure><img src="' + sketchToDataUrl(sk, 1200, 900) + '" alt=""><figcaption>' + esc(sk.name || '现场草图') + ' · ' + esc(fmtDateTime(sk.updatedAt || sk.createdAt)) + '</figcaption></figure>').join('');
+  } catch (e) { sketchHtml = ''; }
+  const kpRows = keyPoints.map((k, i) => '<tr><td>' + (i + 1) + '</td><td>' + esc(k.category || '其他') + '</td><td>' + esc(k.area || '') + '</td><td>' + esc(k.text || '').replace(/\n/g, '<br>') + '</td><td>' + (k.audio && k.audio.dataUrl ? ('有 · ' + esc(fmtDur(k.audio.durMs))) : '—') + '</td></tr>').join('');
   const st = p.stats; let statsLine = '';
   if (st && Array.isArray(st.households)) {
     let b = 0, e = 0; st.households.forEach(h => { b += ((h && h.buildings) || []).length; e += ((h && h.equipment) || []).length; });
-    if (st.households.length || b || e) statsLine = '<h2>五、关联统计</h2><p>损失统计表：' + st.households.length + ' 户，建构筑物 ' + b + ' 行，设备及其他财产 ' + e + ' 行（详细金额请在电脑端查看或导出）。</p>';
+    if (st.households.length || b || e) statsLine = '<h2>七、关联统计</h2><p>损失统计表：' + st.households.length + ' 户，建构筑物 ' + b + ' 行，设备及其他财产 ' + e + ' 行（详细金额请在电脑端查看或导出）。</p>';
   }
-  return '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>' + esc(p.projectName || '现场记录报告') + '</title><style>body{font-family:"Microsoft YaHei","PingFang SC",sans-serif;color:#1c2430;line-height:1.6;max-width:900px;margin:0 auto;padding:28px}h1{color:#b32424;font-size:24px;margin:0 0 4px}h2{font-size:17px;border-left:4px solid #c62f2f;padding-left:8px;margin:26px 0 10px}.sub{color:#6b7480;font-size:13px}table{width:100%;border-collapse:collapse;font-size:13px}th,td{border:1px solid #d7dce3;padding:6px 8px;vertical-align:top;text-align:left}th{background:#f3f4f6}.info td:nth-child(1),.info td:nth-child(3){width:100px;background:#f8f9fb;font-weight:600}.photos{display:grid;grid-template-columns:repeat(2,1fr);gap:14px}figure{margin:0;border:1px solid #e2e6ec;border-radius:6px;padding:8px;page-break-inside:avoid}figure img{width:100%;display:block}figcaption{font-size:12px;color:#555;margin-top:6px}.note{white-space:pre-wrap;border:1px solid #e2e6ec;border-radius:6px;padding:10px;background:#fafbfc}.foot{margin-top:32px;color:#8a93a0;font-size:12px;text-align:center}@media print{body{padding:0}}</style></head><body>' +
+  return '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>' + esc(p.projectName || '现场记录报告') + '</title><style>body{font-family:"Microsoft YaHei","PingFang SC",sans-serif;color:#1c2430;line-height:1.6;max-width:900px;margin:0 auto;padding:28px}h1{color:#b32424;font-size:24px;margin:0 0 4px}h2{font-size:17px;border-left:4px solid #c62f2f;padding-left:8px;margin:26px 0 10px}.sub{color:#6b7480;font-size:13px}table{width:100%;border-collapse:collapse;font-size:13px}th,td{border:1px solid #d7dce3;padding:6px 8px;vertical-align:top;text-align:left}th{background:#f3f4f6}.info td:nth-child(1),.info td:nth-child(3){width:100px;background:#f8f9fb;font-weight:600}.photos,.sketches{display:grid;grid-template-columns:repeat(2,1fr);gap:14px}figure{margin:0;border:1px solid #e2e6ec;border-radius:6px;padding:8px;page-break-inside:avoid}figure img{width:100%;display:block}figcaption{font-size:12px;color:#555;margin-top:6px}.note{white-space:pre-wrap;border:1px solid #e2e6ec;border-radius:6px;padding:10px;background:#fafbfc}.foot{margin-top:32px;color:#8a93a0;font-size:12px;text-align:center}@media print{body{padding:0}}</style></head><body>' +
     '<h1>' + esc(p.projectName || '火灾现场记录报告') + '</h1><div class="sub">现场记录报告 · 生成时间 ' + esc(fmtDateTime(Date.now())) + '</div>' +
     '<h2>一、基本信息</h2><table class="info"><tr><td>项目名称</td><td>' + esc(p.projectName || '') + '</td><td>起火时间</td><td>' + esc(m.fireTime || '') + '</td></tr>' +
     '<tr><td>起火单位</td><td>' + esc(m.unit || '') + '</td><td>勘查人</td><td>' + esc(m.investigator || '') + '</td></tr>' +
     '<tr><td>起火地址</td><td colspan="3">' + esc(m.address || '') + '</td></tr></table>' +
     '<h2>二、火灾时间线（' + evs.length + ' 条）</h2>' + (evs.length ? '<table><thead><tr><th style="width:36px">序号</th><th style="width:110px">时间</th><th>内容</th><th style="width:100px">数据来源</th></tr></thead><tbody>' + rows + '</tbody></table>' : '<p class="sub">暂无时间线记录。</p>') +
     '<h2>三、现场照片（' + photos.length + ' 张）</h2>' + (photos.length ? '<div class="photos">' + photoHtml + '</div>' : '<p class="sub">暂无现场照片。</p>') +
-    '<h2>四、现场备注</h2>' + (m.notes ? '<div class="note">' + esc(m.notes) + '</div>' : '<p class="sub">无。</p>') +
+    '<h2>四、现场草图（' + sketches.length + ' 张）</h2>' + (sketches.length ? '<div class="sketches">' + sketchHtml + '</div>' : '<p class="sub">暂无现场草图。</p>') +
+    '<h2>五、现场勘验关键点（' + keyPoints.length + ' 条）</h2>' + (keyPoints.length ? '<table><thead><tr><th style="width:36px">序号</th><th style="width:76px">类别</th><th style="width:100px">位置 / 区域</th><th>关键点描述</th><th style="width:70px">语音</th></tr></thead><tbody>' + kpRows + '</tbody></table>' : '<p class="sub">暂无关键点记录。</p>') +
+    '<h2>六、现场备注</h2>' + (m.notes ? '<div class="note">' + esc(m.notes) + '</div>' : '<p class="sub">无。</p>') +
     statsLine +
-    '<div class="foot">由「特控火调勘查通 · 安卓版 v' + esc((ST.info && ST.info.version) || '1.0.0') + '」生成 · ' + esc(APP_COPYRIGHT) + '</div></body></html>';
+    '<div class="foot">由「特控火调勘查通 · 安卓版 v' + esc((ST.info && ST.info.version) || '1.1.0') + '」生成 · ' + esc(APP_COPYRIGHT) + '</div></body></html>';
 }
 
 function exportHtml(p, m){
@@ -596,7 +1056,7 @@ function exportHtml(p, m){
       '<button type="button" class="btn block" data-act="save-phone" data-kind="fsp">导出项目文件 .fsp</button>' +
       '<button type="button" class="btn block" data-act="save-phone" data-kind="html">导出记录报告 .html</button>' +
       '<button type="button" class="btn block" data-act="save-phone" data-kind="png">导出' + pageName + ' PNG</button>' +
-    '</div><p class="hint">导出时由系统选择保存位置（如“下载”目录）。.fsp 可在电脑端「设置 → 导入项目文件」中打开。</p></div>' +
+    '</div><p class="hint">导出时由系统选择保存位置（如“下载”目录）。.fsp 含现场草图笔迹与关键点（文字及语音），可在电脑端「设置 → 导入项目文件」中打开；记录报告 HTML 附带草图图片与关键点表。</p></div>' +
     '<div class="card"><div class="card-title">导出给局域网</div>' +
       '<div class="switch-row"><div><b>共享此项目到局域网</b><div class="muted small">开启后，电脑端「局域网空间」会自动发现本项目，可直接点击「导入到本机」，无需手动下载。</div></div>' +
       '<label class="switch"><input type="checkbox" id="projShareToggle" ' + (shared ? 'checked' : '') + '><span></span></label></div>' +
@@ -1019,6 +1479,29 @@ document.addEventListener('click', async e => {
       case 'view-photo': openPhotoModal(el.dataset.id); return;
       case 'photo-save': savePhotoCaption(); return;
       case 'photo-delete': await deletePhotoFlow(); return;
+      case 'sketch-new': await newSketchFlow(); return;
+      case 'sketch-edit': openSketchEditor(el.dataset.id); return;
+      case 'sketch-del': await deleteSketchFlow(el.dataset.id); return;
+      case 'sketch-png': await exportSketchById(el.dataset.id); return;
+      case 'sketch-tool': { const ed = ST.sketch; if (ed) { syncSketchName(); ed.tool = (el.dataset.tool === 'eraser' || el.dataset.tool === 'text') ? el.dataset.tool : 'pen'; renderSketchEditor(); } return; }
+      case 'sketch-color': { const ed = ST.sketch; if (ed) { syncSketchName(); ed.color = el.dataset.color || '#1c2430'; if (ed.tool === 'eraser') ed.tool = 'pen'; renderSketchEditor(); } return; }
+      case 'sketch-width': { const ed = ST.sketch; if (ed) { syncSketchName(); ed.width = Number(el.dataset.width) || 0.009; renderSketchEditor(); } return; }
+      case 'sketch-undo': syncSketchName(); sketchUndo(); return;
+      case 'sketch-redo': syncSketchName(); sketchRedo(); return;
+      case 'sketch-clear': await clearSketchFlow(); return;
+      case 'sketch-export': await exportSketchEditorPng(); return;
+      case 'sketch-save': await saveSketchEditor(); return;
+      case 'sketch-close': await closeSketchEditor(); return;
+      case 'kp-add': openKpModal(null); return;
+      case 'kp-edit': openKpModal(el.dataset.id); return;
+      case 'kp-del': await deleteKpFlow(el.dataset.id); return;
+      case 'kp-save': await saveKpFromModal(el.dataset.id || ''); return;
+      case 'kp-rec': await toggleKpRecord(); return;
+      case 'kp-stt': await kpSpeechToText(); return;
+      case 'kp-rec-clear': { ST.kpAudio = null; const box = $('kpAudioBox'); if (box) box.innerHTML = ''; const clr = $('kpRecClear'); if (clr) clr.style.display = 'none'; const tm = $('kpRecTime'); if (tm) tm.textContent = ''; toast('已删除语音'); return; }
+      case 'kp-digest': openKpDigestModal(); return;
+      case 'kp-copy-digest': await copyKpDigest(); return;
+      case 'kp-export-txt': await exportKpTxt(); return;
       case 'save-phone': await saveToPhone(el.dataset.kind); return;
       case 'lan-export': await exportToLan(el.dataset.kind); return;
       case 'push-copy': await pushCopy(ST.curId); return;
@@ -1095,12 +1578,18 @@ document.addEventListener('change', async e => {
 
 /* ------------------------------ 安卓返回键 / 生命周期 ------------------------------ */
 window.__tkBack = function(){
-  if (ST.modal) { closeModal(null); return 'handled'; }
+  if (ST.modal) {
+    if (ST.sketch) { try { closeSketchEditor(); } catch (e) { closeModal(null); } return 'handled'; }
+    closeModal(null); return 'handled';
+  }
   if (ST.view === 'project') { goHome(); return 'handled'; }
   if (ST.view !== 'home') { switchTop('home'); return 'handled'; }
   return 'exit';
 };
-window.__tkPause = function(){ if (ST.curId && ST.dirty) { try { flushSave(); } catch (e) {} } };
+window.__tkPause = function(){
+  if (ST.kpRecording) { ST.kpRecording = false; stopKpTimer(); try { api('recordStop', { discard: true }).catch(() => {}); } catch (e) {} }
+  if (ST.curId && ST.dirty) { try { flushSave(); } catch (e) {} }
+};
 window.__tkResume = function(){ if (ST.view === 'lan' || ST.view === 'home') refreshLan(false); };
 window.addEventListener('pagehide', () => { if (ST.curId && ST.dirty) { try { flushSave(); } catch (e) {} } });
 

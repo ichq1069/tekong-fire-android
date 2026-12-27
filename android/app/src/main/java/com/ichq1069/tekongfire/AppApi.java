@@ -1,20 +1,26 @@
 package com.ichq1069.tekongfire;
 
+import android.Manifest;
 import android.app.Activity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Matrix;
 import android.media.ExifInterface;
+import android.media.MediaRecorder;
 import android.net.Uri;
+import android.os.Build;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
+import android.speech.RecognizerIntent;
 import android.util.Base64;
 import android.webkit.MimeTypeMap;
 
+import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
 
 import org.json.JSONArray;
@@ -22,6 +28,7 @@ import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -39,12 +46,18 @@ public class AppApi {
     private static final int REQ_CAMERA = 2002;
     private static final int REQ_IMPORT_FILE = 2003;
     private static final int REQ_SAVE_FILE = 2004;
+    private static final int REQ_SPEECH = 2005;
+    private static final int REQ_AUDIO_PERM = 2010;
 
     private final MainActivity activity;
     private final SqliteStore store;
     private final AppPrefs prefs;
     private final LanShareService lan;
     private android.net.wifi.WifiManager.MulticastLock multicastLock;
+    private MediaRecorder recorder;
+    private String recPath = "";
+    private long recStartedAt = 0L;
+    private boolean recActive = false;
 
     private static class Pending {
         CompletableFuture<JSONObject> future;
@@ -74,6 +87,13 @@ public class AppApi {
     }
 
     public void shutdown() {
+        try {
+            if (recActive && recorder != null) {
+                try { recorder.stop(); } catch (Exception ignore) {}
+                try { recorder.release(); } catch (Exception ignore) {}
+            }
+        } catch (Exception ignore) {}
+        recActive = false; recorder = null; recPath = "";
         try { lan.stop(); } catch (Exception ignore) {}
         releaseMulticast();
     }
@@ -124,6 +144,9 @@ public class AppApi {
                 case "pickPhoto": return pickPhoto(args);
                 case "importProjectFile": return importProjectFile();
                 case "saveFile": return saveFile(args);
+                case "recordStart": return recordStart();
+                case "recordStop": return recordStop(args);
+                case "speechToText": return speechToText(args);
                 case "lanExport": return lanExport(args);
                 case "copyText": return copyText(args);
                 default: return err("未知接口：" + action);
@@ -522,6 +545,24 @@ public class AppApi {
                 } else {
                     res.put("ok", false).put("cancelled", true);
                 }
+            } else if (requestCode == REQ_SPEECH) {
+                if (resultCode == Activity.RESULT_OK && data != null) {
+                    ArrayList<String> texts = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
+                    JSONArray arr = new JSONArray();
+                    if (texts != null) {
+                        for (int i = 0; i < texts.size(); i++) {
+                            String t = texts.get(i);
+                            if (t != null && !t.trim().isEmpty()) arr.put(t.trim());
+                        }
+                    }
+                    if (arr.length() > 0) {
+                        res.put("ok", true).put("text", arr.optString(0, "")).put("texts", arr);
+                    } else {
+                        res.put("ok", false).put("error", "没有识别到语音内容，请重试或改用文字输入");
+                    }
+                } else {
+                    res.put("ok", false).put("cancelled", true);
+                }
             } else {
                 res.put("ok", false).put("error", "未知操作");
             }
@@ -529,6 +570,153 @@ public class AppApi {
             res = err("处理失败：" + (e.getMessage() == null ? String.valueOf(e) : e.getMessage()));
         }
         p.future.complete(res);
+    }
+
+    /* ============================== 录音 / 语音转文字 ============================== */
+
+    private boolean hasMicPermission() {
+        try {
+            return ContextCompat.checkSelfPermission(this.activity, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private boolean ensureMicPermission() {
+        if (hasMicPermission()) return true;
+        CompletableFuture<JSONObject> fut = begin("permission");
+        activity.runOnUiThread(() -> {
+            try {
+                activity.requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_AUDIO_PERM);
+            } catch (Exception e) {
+                synchronized (AppApi.this) {
+                    if (pending != null && pending.future == fut) pending = null;
+                }
+                fut.complete(err("无法申请录音权限：" + e.getMessage()));
+            }
+        });
+        JSONObject r = waitFuture(fut);
+        return r != null && r.optBoolean("granted", false);
+    }
+
+    /** 由 MainActivity.onRequestPermissionsResult 调用。 */
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        if (requestCode != REQ_AUDIO_PERM) return;
+        boolean granted = grantResults != null && grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+        Pending p;
+        synchronized (this) {
+            p = pending;
+            pending = null;
+        }
+        if (p != null && p.future != null) {
+            JSONObject res = new JSONObject();
+            try { res.put("ok", true).put("granted", granted); } catch (Exception ignore) {}
+            p.future.complete(res);
+        }
+    }
+
+    private JSONObject recordStart() {
+        if (recActive) return err("正在录音中，请先停止当前录音");
+        if (!ensureMicPermission()) return err("未授予麦克风权限，无法录音；请在系统设置中允许本应用使用麦克风");
+        return startRecorder();
+    }
+
+    private synchronized JSONObject startRecorder() {
+        if (recActive) return err("正在录音中，请先停止当前录音");
+        try {
+            File dir = new File(activity.getCacheDir(), "rec");
+            if (!dir.exists()) dir.mkdirs();
+            File f = new File(dir, "kp_" + System.currentTimeMillis() + ".m4a");
+            MediaRecorder mr = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) ? new MediaRecorder(activity) : new MediaRecorder();
+            mr.setAudioSource(MediaRecorder.AudioSource.MIC);
+            mr.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
+            mr.setAudioEncoder(MediaRecorder.AudioEncoder.AAC);
+            mr.setAudioSamplingRate(44100);
+            mr.setAudioBitRate(64000);
+            mr.setAudioChannels(1);
+            mr.setOutputFile(f.getAbsolutePath());
+            mr.prepare();
+            mr.start();
+            recorder = mr; recPath = f.getAbsolutePath(); recStartedAt = System.currentTimeMillis(); recActive = true;
+            JSONObject r = new JSONObject();
+            r.put("ok", true).put("startedAt", recStartedAt);
+            return r;
+        } catch (Exception e) {
+            try { if (recorder != null) recorder.release(); } catch (Exception ignore) {}
+            recorder = null; recActive = false; recPath = "";
+            return err("无法开始录音：" + (e.getMessage() == null ? String.valueOf(e) : e.getMessage()));
+        }
+    }
+
+    private synchronized JSONObject recordStop(JSONObject args) {
+        boolean discard = args != null && args.optBoolean("discard", false);
+        if (!recActive || recorder == null) return err("当前没有正在进行的录音");
+        boolean stopped = false;
+        try { recorder.stop(); stopped = true; } catch (Exception e) { stopped = false; }
+        try { recorder.release(); } catch (Exception ignore) {}
+        recorder = null; recActive = false;
+        long dur = Math.max(1L, System.currentTimeMillis() - recStartedAt);
+        String path = recPath; recPath = "";
+        File f = new File(path);
+        if (!stopped) {
+            try { f.delete(); } catch (Exception ignore) {}
+            return err("录音时间太短或录音失败，请重试");
+        }
+        if (!f.exists() || f.length() == 0) {
+            try { f.delete(); } catch (Exception ignore) {}
+            return err("录音文件为空，请重试");
+        }
+        byte[] data;
+        try { data = readFileBytes(f); } catch (Exception e) { data = null; }
+        try { f.delete(); } catch (Exception ignore) {}
+        if (discard) {
+            JSONObject r = new JSONObject();
+            try { r.put("ok", true).put("discarded", true); } catch (Exception ignore) {}
+            return r;
+        }
+        if (data == null || data.length == 0) return err("读取录音文件失败");
+        try {
+            JSONObject audio = new JSONObject();
+            audio.put("mime", "audio/mp4");
+            audio.put("size", data.length);
+            audio.put("durMs", dur);
+            audio.put("name", "关键点语音_" + System.currentTimeMillis() + ".m4a");
+            audio.put("dataUrl", "data:audio/mp4;base64," + Base64.encodeToString(data, Base64.NO_WRAP));
+            JSONObject r = new JSONObject();
+            r.put("ok", true).put("audio", audio);
+            return r;
+        } catch (Exception e) {
+            return err("录音处理失败：" + e.getMessage());
+        }
+    }
+
+    private static byte[] readFileBytes(File f) throws Exception {
+        try (FileInputStream in = new FileInputStream(f)) {
+            ByteArrayOutputStream bo = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) != -1) bo.write(buf, 0, n);
+            return bo.toByteArray();
+        }
+    }
+
+    private JSONObject speechToText(JSONObject args) {
+        String lang = args != null ? args.optString("language", "zh-CN") : "zh-CN";
+        if (lang == null || lang.trim().isEmpty()) lang = "zh-CN";
+        Intent it = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+        it.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+        it.putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang);
+        it.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, lang);
+        it.putExtra(RecognizerIntent.EXTRA_PROMPT, "请说出现场勘验关键点");
+        it.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3);
+        try {
+            if (it.resolveActivity(activity.getPackageManager()) == null) {
+                return err("当前手机没有可用的系统语音识别服务，请改用文字输入或录音");
+            }
+        } catch (Exception ignore) {}
+        CompletableFuture<JSONObject> fut = begin("speech");
+        launch(it, REQ_SPEECH);
+        return waitFuture(fut);
     }
 
     private String displayName(Uri uri) {

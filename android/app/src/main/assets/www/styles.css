@@ -231,3 +231,56 @@ img{max-width:100%}
 .toast{max-width:min(92vw,460px);background:rgba(28,36,48,.93);color:#fff;border-radius:12px;padding:10px 14px;font-size:13.5px;line-height:1.5;box-shadow:0 6px 20px rgba(0,0,0,.25);overflow-wrap:anywhere;word-break:break-word;animation:fadeIn .15s ease}
 .toast.err{background:rgba(178,36,36,.96)}
 .toast.out{opacity:0;transition:opacity .25s}
+/* ------------------------------ 现场草图 ------------------------------ */
+.sketch-modal{background:#f3f4f6}
+.sketch-modal .sketch-head{background:#101418;color:#fff;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:calc(8px + env(safe-area-inset-top)) 10px 8px;flex:0 0 auto}
+.sketch-head .btn{background:#252c35;border-color:#333d49;color:#fff;min-height:34px}
+.sketch-head .btn.primary{background:#c62f2f;border-color:#c62f2f;color:#fff}
+.sketch-modal-title{flex:1;text-align:center;font-size:15px;font-weight:700;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sketch-tools{background:#fff;padding:7px 10px;border-bottom:1px solid #e6eaf0;flex:0 0 auto}
+.sk-tool-row{display:flex;flex-wrap:wrap;align-items:center;gap:5px;margin:3px 0}
+.sk-tool{border:1px solid #dde2e9;background:#fff;border-radius:9px;padding:6px 10px;font-size:12.5px;font-weight:600;color:#3a4350;min-height:32px}
+.sk-tool.active{background:#c62f2f;border-color:#c62f2f;color:#fff}
+.sk-tool:disabled{opacity:.38}
+.sk-chip{display:inline-flex;align-items:center;gap:4px;border:1px solid #dde2e9;background:#fff;border-radius:999px;padding:4px 7px;font-size:11.5px;color:#3a4350;min-height:29px;font-weight:600}
+.sk-chip i{width:11px;height:11px;border-radius:50%;display:inline-block;border:1px solid rgba(0,0,0,.12)}
+.sk-chip.active{border-color:#c62f2f;background:#fdecec;color:#b32424}
+.sk-sep{width:1px;height:20px;background:#e4e8ee;margin:0 2px}
+.sk-tip{font-size:11.5px;color:#8a93a0;margin-left:auto;flex:1 1 auto;text-align:right;min-width:90px}
+.sketch-body{flex:1;overflow-y:auto;padding:10px 10px calc(16px + env(safe-area-inset-bottom));-webkit-overflow-scrolling:touch}
+.sketch-stage{background:#fff;border:1px solid #dfe4ea;border-radius:12px;overflow:hidden;touch-action:none;user-select:none;-webkit-user-select:none}
+.sketch-stage canvas{display:block;width:100%;height:auto;touch-action:none;cursor:crosshair;background-color:#fff;background-image:linear-gradient(#edf0f4 1px,transparent 1px),linear-gradient(90deg,#edf0f4 1px,transparent 1px),linear-gradient(#dce2ea 1px,transparent 1px),linear-gradient(90deg,#dce2ea 1px,transparent 1px);background-size:24px 24px,24px 24px,144px 144px,144px 144px}
+.sketch-name-row{display:flex;align-items:center;gap:8px;margin-top:10px}
+.sketch-name-row .input{flex:1;min-width:0}
+.sketch-hint{margin-top:6px}
+.sketch-list{padding:8px 14px 0;display:flex;flex-direction:column;gap:10px;max-width:760px;margin:0 auto}
+.sketch-list+.hint,.kp-list+.hint{padding:0 16px;max-width:760px;margin:8px auto 0}
+.sketch-list .empty{margin:0}
+.sketch-card{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:0;padding:12px}
+.sketch-thumb{width:112px;height:84px;border-radius:10px;overflow:hidden;background:#f6f8fa;border:1px solid #e6eaf0;display:flex;align-items:center;justify-content:center;flex:0 0 auto;cursor:pointer;text-align:center;padding:4px}
+.sketch-thumb img{width:100%;height:100%;object-fit:contain;display:block}
+.sketch-info{flex:1;min-width:100px;display:flex;flex-direction:column;gap:3px}
+.sketch-info b{font-size:14px;word-break:break-word}
+.sketch-acts{display:flex;gap:6px;flex-wrap:wrap;width:100%}
+.sketch-acts .btn{flex:1 1 auto}
+
+/* ------------------------------ 现场勘验关键点 ------------------------------ */
+.kp-toolbar{display:flex;gap:8px;margin:6px 14px 0;max-width:760px;flex-wrap:wrap}
+.kp-list{padding:8px 14px 0;display:flex;flex-direction:column;gap:9px;max-width:760px;margin:0 auto}
+.kp-list .empty{margin:0}
+.kp-item{background:#fff;border-radius:14px;padding:11px 12px;box-shadow:0 2px 10px rgba(20,30,50,.06)}
+.kp-head{display:flex;align-items:center;flex-wrap:wrap;gap:6px}
+.kp-idx{font-size:11px;font-weight:700;color:#8a93a0;font-family:ui-monospace,Consolas,monospace}
+.kp-cat{font-size:11px;font-weight:700;color:#b32424;background:#fdecec;border-radius:999px;padding:2px 8px}
+.kp-area{font-size:12px;color:#1f5fbf;background:#eaf2fd;border-radius:999px;padding:2px 8px;word-break:break-word}
+.kp-time{font-size:11px;color:#8a93a0}
+.kp-acts{margin-left:auto;display:flex;gap:4px}
+.kp-text{font-size:14px;white-space:pre-wrap;word-break:break-word;margin-top:7px;line-height:1.55}
+.kp-audio{margin-top:8px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.kp-audio audio{height:34px;width:230px;max-width:68vw}
+.kp-voice-box{border:1px dashed #d9dee6;border-radius:12px;padding:10px 11px;background:#fafbfc;margin-top:4px}
+.kp-voice-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;font-size:13px}
+.kp-voice-btns{display:flex;gap:8px;flex-wrap:wrap}
+.kp-voice-btns .btn.recording{background:#c62f2f;border-color:#c62f2f;color:#fff}
+.kp-audio-preview{margin-top:9px;display:flex;flex-direction:column;gap:5px}
+.kp-audio-preview audio{width:100%;height:36px}
