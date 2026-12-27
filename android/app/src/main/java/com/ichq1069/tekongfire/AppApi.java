@@ -48,6 +48,7 @@ public class AppApi {
     private static final int REQ_SAVE_FILE = 2004;
     private static final int REQ_SPEECH = 2005;
     private static final int REQ_AUDIO_PERM = 2010;
+    private static final String WECHAT_PKG = "com.tencent.mm";
 
     private final MainActivity activity;
     private final SqliteStore store;
@@ -144,6 +145,7 @@ public class AppApi {
                 case "pickPhoto": return pickPhoto(args);
                 case "importProjectFile": return importProjectFile();
                 case "saveFile": return saveFile(args);
+                case "shareFile": return shareFile(args);
                 case "recordStart": return recordStart();
                 case "recordStop": return recordStop(args);
                 case "speechToText": return speechToText(args);
@@ -473,6 +475,92 @@ public class AppApi {
         it.putExtra(Intent.EXTRA_TITLE, filename);
         launch(it, REQ_SAVE_FILE);
         return waitFuture(fut);
+    }
+
+    /**
+     * 导出文件直接分享（默认调起微信）：写入缓存 share/ 目录，经 FileProvider 生成 content:// URI，
+     * 用 ACTION_SEND 直接发给微信（com.tencent.mm）；未安装微信或微信不接收该类型时退回系统分享面板。
+     */
+    private JSONObject shareFile(JSONObject args) {
+        String filename = safeFilename(args.optString("filename", "导出文件"));
+        String mime = args.optString("mime", "application/octet-stream");
+        byte[] data;
+        if (args.has("base64")) {
+            try { data = Base64.decode(args.optString("base64", ""), Base64.DEFAULT); }
+            catch (Exception e) { return err("文件内容编码无效"); }
+        } else {
+            data = args.optString("text", "").getBytes(StandardCharsets.UTF_8);
+        }
+        if (data.length > 64 * 1024 * 1024) return err("文件超过 64MB 限制");
+        Uri uri;
+        try {
+            File dir = new File(activity.getCacheDir(), "share");
+            if (!dir.exists() && !dir.mkdirs()) return err("无法创建分享缓存目录");
+            File[] olds = dir.listFiles();
+            if (olds != null) {
+                for (File old : olds) {
+                    try { if (old.isFile()) old.delete(); } catch (Exception ignore) {}
+                }
+            }
+            File f = new File(dir, filename);
+            try (FileOutputStream fos = new FileOutputStream(f)) {
+                fos.write(data);
+                fos.flush();
+            }
+            uri = FileProvider.getUriForFile(activity, activity.getPackageName() + ".fileprovider", f);
+        } catch (Exception e) {
+            return err("准备分享文件失败：" + (e.getMessage() == null ? String.valueOf(e) : e.getMessage()));
+        }
+        String target = args.optString("target", "wechat");
+        CompletableFuture<JSONObject> fut = new CompletableFuture<>();
+        activity.runOnUiThread(() -> {
+            try {
+                if ("wechat".equalsIgnoreCase(target)) {
+                    try {
+                        activity.startActivity(wechatShareIntent(mime, uri, filename));
+                        fut.complete(new JSONObject().put("ok", true).put("target", "wechat").put("filename", filename));
+                        return;
+                    } catch (Exception first) {
+                        if (!"*/*".equals(mime)) {
+                            try {
+                                activity.startActivity(wechatShareIntent("*/*", uri, filename));
+                                fut.complete(new JSONObject().put("ok", true).put("target", "wechat").put("filename", filename));
+                                return;
+                            } catch (Exception ignore) {}
+                        }
+                    }
+                }
+                Intent chooser = Intent.createChooser(buildShareIntent(mime, uri, filename), "分享 " + filename);
+                activity.startActivity(chooser);
+                fut.complete(new JSONObject().put("ok", true).put("target", "chooser").put("filename", filename));
+            } catch (Exception e) {
+                try {
+                    fut.complete(err("无法调起分享：" + (e.getMessage() == null ? String.valueOf(e) : e.getMessage())));
+                } catch (Exception ignore) {}
+            }
+        });
+        try {
+            return fut.get(15, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            return err("调起分享超时，请重试");
+        }
+    }
+
+    private Intent wechatShareIntent(String mime, Uri uri, String filename) {
+        Intent it = buildShareIntent(mime, uri, filename);
+        it.setPackage(WECHAT_PKG);
+        return it;
+    }
+
+    private Intent buildShareIntent(String mime, Uri uri, String filename) {
+        Intent it = new Intent(Intent.ACTION_SEND);
+        it.setType(mime);
+        it.putExtra(Intent.EXTRA_STREAM, uri);
+        it.putExtra(Intent.EXTRA_SUBJECT, filename);
+        it.putExtra(Intent.EXTRA_TITLE, filename);
+        it.setClipData(ClipData.newRawUri(filename, uri));
+        it.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        return it;
     }
 
     /** 由 MainActivity.onActivityResult 调用。 */

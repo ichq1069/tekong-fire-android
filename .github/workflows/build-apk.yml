@@ -67,12 +67,24 @@ jobs:
           gradle -p android :app:assembleRelease --no-daemon --stacktrace
           ls -l android/app/build/outputs/apk/release/
 
+      - name: Verify APK signer
+        run: |
+          set -e
+          APK=$(ls android/app/build/outputs/apk/release/*.apk | head -1)
+          APKSIGNER=$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          "$APKSIGNER" verify --print-certs "$APK"
+          if [ -z "$ANDROID_KEYSTORE_B64" ]; then
+            echo "::warning::未配置 ANDROID_KEYSTORE_B64，本次使用 debug 签名，不可作为正式发布包"
+          fi
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+
       - name: Package artifact
         run: |
           set -e
           APK=$(ls android/app/build/outputs/apk/release/*.apk | head -1)
           mkdir -p dist-apk
-          cp "$APK" "dist-apk/特控火调勘查通_安卓版_v1.1.0.apk"
+          cp "$APK" "dist-apk/特控火调勘查通_安卓版_v1.2.0.apk"
           cd dist-apk
           sha256sum *.apk | tee sha256.txt
           ls -l

@@ -397,7 +397,8 @@ function drawHtml(p){
   return '<div class="seg"><button type="button" class="' + (page === 'plan' ? 'active' : '') + '" data-act="draw-page" data-page="plan">平面图</button><button type="button" class="' + (page === 'map' ? 'active' : '') + '" data-act="draw-page" data-page="map">方位图</button></div>' +
     '<div class="card draw-card"><div id="drawBox" class="draw-box">' + drawBoxHtml(page) + '</div></div>' +
     '<div class="btn-row"><button type="button" class="btn" data-act="draw-full">全屏查看</button><button type="button" class="btn primary" data-act="export-draw-png">导出图纸 PNG</button></div>' +
-    '<p class="hint">图纸由电脑端渲染引擎在手机上预览（只读），本机不提供绘图编辑；可导出 PNG 到手机，或在「导出」页生成局域网下载链接。</p>';
+    '<div class="btn-row"><button type="button" class="btn wechat" data-act="share-wechat" data-kind="png">分享' + (page === 'map' ? '方位图' : '平面图') + ' PNG 到微信</button></div>' +
+    '<p class="hint">图纸由电脑端渲染引擎在手机上预览（只读），本机不提供绘图编辑；可导出 PNG 到手机、直接分享到微信，或在「导出」页生成局域网下载链接。</p>';
 }
 function drawBoxHtml(page){
   const cache = ST.drawCache && ST.drawCache[page];
@@ -652,9 +653,10 @@ function sketchHtml(m, sketches){
       '<div class="sketch-info"><b>' + esc(sk.name || '现场草图') + '</b><span class="muted small">' + esc(fmtShort(sk.updatedAt || sk.createdAt)) + ' · ' + n + ' 笔</span></div>' +
       '<div class="sketch-acts"><button type="button" class="btn small primary" data-act="sketch-edit" data-id="' + esc(sk.id) + '">绘制</button>' +
       '<button type="button" class="btn small" data-act="sketch-png" data-id="' + esc(sk.id) + '">导出 PNG</button>' +
+      '<button type="button" class="btn small wechat" data-act="sketch-share" data-id="' + esc(sk.id) + '">分享到微信</button>' +
       '<button type="button" class="btn small danger-ghost" data-act="sketch-del" data-id="' + esc(sk.id) + '">删除</button></div></div>';
   }).join('') : '<div class="empty small"><div class="empty-ico">✏️</div><div class="empty-title">还没有现场草图</div><div class="empty-sub">在现场用手机快速绘制房间轮廓、门窗、起火点与物品位置，并添加文字标注，作为回电脑端正式绘制平面图 / 方位图和写勘验笔录的参考。</div></div>';
-  return '<div class="list-head"><span class="muted">共 ' + sketches.length + ' 张 · 可绘制 / 标注 / 导出</span><button type="button" class="btn primary small" data-act="sketch-new">＋ 新建草图</button></div>' +
+  return '<div class="list-head"><span class="muted">共 ' + sketches.length + ' 张 · 可绘制 / 标注 / 导出 / 分享</span><button type="button" class="btn primary small" data-act="sketch-new">＋ 新建草图</button></div>' +
     '<div class="sketch-list">' + cards + '</div>' +
     '<p class="hint">草图以矢量笔迹保存在项目 appMeta.mobile.sketches 中（随 .fsp 与局域网共享回传电脑端），记录报告中也会附带草图图片。回到电脑端后可按草图绘制正式平面图 / 方位图，并在勘验笔录中引用草图与关键点。</p>';
 }
@@ -697,6 +699,7 @@ function renderSketchEditor(){
       '<div class="sk-tool-row">' +
         '<button type="button" class="sk-tool" data-act="sketch-clear">清空</button>' +
         '<button type="button" class="sk-tool" data-act="sketch-export">导出 PNG</button>' +
+        '<button type="button" class="sk-tool wechat" data-act="sketch-share">分享到微信</button>' +
         '<span class="sk-tip">' + tip + '</span>' +
       '</div>' +
     '</div>' +
@@ -832,6 +835,22 @@ async function saveSketchDataUrl(sk, name){
     if (r && r.ok) toast('草图 PNG 已保存'); else toast('导出失败：' + ((r && r.error) || '未知错误'), true);
   } catch (e) { toast('导出失败：' + errText(e), true); }
 }
+async function shareSketchDataUrl(sk, name){
+  try {
+    const url = sketchToDataUrl(sk, 1600, 1200);
+    const base = safeFilename((ST.proj && ST.proj.projectName) || '项目');
+    await shareFileToWechat({ filename: base + '_' + safeFilename(name || '现场草图') + '.png', mime: 'image/png', base64: url.split(',')[1] }, '草图 PNG');
+  } catch (e) { toast('分享失败：' + errText(e), true); }
+}
+async function shareSketchById(id){
+  const sk = findSketch(id); if (!sk) { toast('草图不存在', true); return; }
+  await shareSketchDataUrl(sk, sk.name || '现场草图');
+}
+async function shareSketchEditorPng(){
+  const ed = ST.sketch; if (!ed) return;
+  syncSketchName();
+  await shareSketchDataUrl({ strokes: ed.strokes || [] }, ed.name || '现场草图');
+}
 async function exportSketchById(id){
   const sk = findSketch(id); if (!sk) { toast('草图不存在', true); return; }
   await saveSketchDataUrl(sk, sk.name || '现场草图');
@@ -872,7 +891,7 @@ function keyPointsHtml(m, keyPoints){
       '</div>';
   }).join('') : '<div class="empty small"><div class="empty-ico">📍</div><div class="empty-title">还没有现场勘验关键点</div><div class="empty-sub">记录起火点、烟熏 / 燃烧痕迹、电气线路、门窗状态、物品位置等关键事实，支持文字输入、录音与语音转文字；回电脑端后用于绘制正式图纸和撰写勘验笔录。</div></div>';
   return '<div class="list-head"><span class="muted">共 ' + list.length + ' 条 · 文字 / 语音 / 语音转文字</span><button type="button" class="btn primary small" data-act="kp-add">＋ 添加关键点</button></div>' +
-    (list.length ? '<div class="kp-toolbar"><button type="button" class="btn small" data-act="kp-digest">生成笔录要点</button><button type="button" class="btn small" data-act="kp-export-txt">导出要点 TXT</button></div>' : '') +
+    (list.length ? '<div class="kp-toolbar"><button type="button" class="btn small" data-act="kp-digest">生成笔录要点</button><button type="button" class="btn small" data-act="kp-export-txt">导出要点 TXT</button><button type="button" class="btn small wechat" data-act="kp-share-txt">分享到微信</button></div>' : '') +
     '<div class="kp-list">' + items + '</div>' +
     '<p class="hint">关键点保存在项目 appMeta.mobile.keyPoints 中（文字与语音 dataUrl），随 .fsp、局域网共享回传电脑端，并写入记录报告；「生成笔录要点」可把全部关键点整理为可直接粘贴到勘验笔录 / 绘图说明的文字。</p>';
 }
@@ -1015,6 +1034,11 @@ async function exportKpTxt(){
     if (r && r.ok) toast('已导出关键点 TXT'); else toast('导出失败：' + ((r && r.error) || '未知错误'), true);
   } catch (e) { toast('导出失败：' + errText(e), true); }
 }
+async function shareKpTxt(){
+  const text = kpDigestText(); if (!text) { toast('还没有关键点记录', true); return; }
+  const base = safeFilename((ST.proj && ST.proj.projectName) || '项目');
+  await shareFileToWechat({ filename: base + '_现场勘验关键点.txt', mime: 'text/plain', text: text }, '关键点要点 TXT');
+}
 
 /* ------------------------------ 导出 / 报告 ------------------------------ */
 function buildReportHtml(){
@@ -1043,7 +1067,7 @@ function buildReportHtml(){
     '<h2>五、现场勘验关键点（' + keyPoints.length + ' 条）</h2>' + (keyPoints.length ? '<table><thead><tr><th style="width:36px">序号</th><th style="width:76px">类别</th><th style="width:100px">位置 / 区域</th><th>关键点描述</th><th style="width:70px">语音</th></tr></thead><tbody>' + kpRows + '</tbody></table>' : '<p class="sub">暂无关键点记录。</p>') +
     '<h2>六、现场备注</h2>' + (m.notes ? '<div class="note">' + esc(m.notes) + '</div>' : '<p class="sub">无。</p>') +
     statsLine +
-    '<div class="foot">由「特控火调勘查通 · 安卓版 v' + esc((ST.info && ST.info.version) || '1.1.0') + '」生成 · ' + esc(APP_COPYRIGHT) + '</div></body></html>';
+    '<div class="foot">由「特控火调勘查通 · 安卓版 v' + esc((ST.info && ST.info.version) || '1.2.0') + '」生成 · ' + esc(APP_COPYRIGHT) + '</div></body></html>';
 }
 
 function exportHtml(p, m){
@@ -1057,6 +1081,12 @@ function exportHtml(p, m){
       '<button type="button" class="btn block" data-act="save-phone" data-kind="html">导出记录报告 .html</button>' +
       '<button type="button" class="btn block" data-act="save-phone" data-kind="png">导出' + pageName + ' PNG</button>' +
     '</div><p class="hint">导出时由系统选择保存位置（如“下载”目录）。.fsp 含现场草图笔迹与关键点（文字及语音），可在电脑端「设置 → 导入项目文件」中打开；记录报告 HTML 附带草图图片与关键点表。</p></div>' +
+    '<div class="card"><div class="card-title">分享到微信</div>' +
+      '<div class="btn-col">' +
+        '<button type="button" class="btn block wechat" data-act="share-wechat" data-kind="fsp">分享项目文件 .fsp 到微信</button>' +
+        '<button type="button" class="btn block wechat" data-act="share-wechat" data-kind="html">分享记录报告 .html 到微信</button>' +
+        '<button type="button" class="btn block wechat" data-act="share-wechat" data-kind="png">分享' + pageName + ' PNG 到微信</button>' +
+      '</div><p class="hint">直接生成文件并调起微信发送给好友 / 群聊，无需先保存到手机再在微信里找文件；未安装微信或微信不接收该类型时，会自动打开系统分享面板。</p></div>' +
     '<div class="card"><div class="card-title">导出给局域网</div>' +
       '<div class="switch-row"><div><b>共享此项目到局域网</b><div class="muted small">开启后，电脑端「局域网空间」会自动发现本项目，可直接点击「导入到本机」，无需手动下载。</div></div>' +
       '<label class="switch"><input type="checkbox" id="projShareToggle" ' + (shared ? 'checked' : '') + '><span></span></label></div>' +
@@ -1083,25 +1113,45 @@ async function ensureLanOn(){
   ST.lastLanSig = lanSig(r);
   return true;
 }
-async function saveToPhone(kind){
+async function buildProjectFile(kind){
   const base = safeFilename((ST.proj && ST.proj.projectName) || '项目');
+  if (kind === 'fsp') return { filename: base + '.fsp', mime: 'application/json', text: JSON.stringify(ST.proj) };
+  if (kind === 'html') return { filename: base + '_现场记录报告.html', mime: 'text/html', text: buildReportHtml() };
+  if (kind === 'png') {
+    const page = ST.drawPage || 'plan';
+    const cache = await ensureDrawCache(page);
+    if (!cache) return null;
+    return { filename: base + '_' + (page === 'map' ? '方位图' : '平面图') + '.png', mime: 'image/png', base64: cache.dataUrl.split(',')[1] };
+  }
+  return null;
+}
+async function shareFileToWechat(payload, label){
   try {
-    let r;
-    if (kind === 'fsp') {
-      r = await api('saveFile', { filename: base + '.fsp', mime: 'application/json', text: JSON.stringify(ST.proj) });
-    } else if (kind === 'html') {
-      r = await api('saveFile', { filename: base + '_现场记录报告.html', mime: 'text/html', text: buildReportHtml() });
-    } else if (kind === 'png') {
-      const page = ST.drawPage || 'plan';
-      const cache = await ensureDrawCache(page);
-      if (!cache) { toast('图纸渲染失败，无法导出 PNG', true); return; }
-      r = await api('saveFile', { filename: base + '_' + (page === 'map' ? '方位图' : '平面图') + '.png', mime: 'image/png', base64: cache.dataUrl.split(',')[1] });
-      if (ST.tab === 'draw') updateDrawBox();
-    } else return;
+    const r = await api('shareFile', Object.assign({ target: 'wechat' }, payload));
+    if (r && r.ok) {
+      if (r.target === 'wechat') toast('已调起微信分享：' + (label || payload.filename));
+      else toast('未直接调起微信，已打开系统分享面板：' + (label || payload.filename));
+    } else toast('分享失败：' + ((r && r.error) || '未知错误'), true);
+  } catch (e) { toast('分享失败：' + errText(e), true); }
+}
+async function saveToPhone(kind){
+  try {
+    const payload = await buildProjectFile(kind);
+    if (!payload) { toast('图纸渲染失败，无法导出 PNG', true); return; }
+    const r = await api('saveFile', payload);
+    if (kind === 'png' && ST.tab === 'draw') updateDrawBox();
     if (!r || r.cancelled) return;
     if (r.ok) toast('已保存：' + (kind === 'png' ? 'PNG 图纸' : (kind === 'fsp' ? '项目文件 .fsp' : '记录报告 .html')));
     else toast('保存失败：' + ((r && r.error) || '未知错误'), true);
   } catch (e) { toast('保存失败：' + errText(e), true); }
+}
+async function shareProjectToWechat(kind){
+  try {
+    const payload = await buildProjectFile(kind);
+    if (!payload) { toast('图纸渲染失败，无法分享 PNG', true); return; }
+    if (kind === 'png' && ST.tab === 'draw') updateDrawBox();
+    await shareFileToWechat(payload, kind === 'png' ? 'PNG 图纸' : (kind === 'fsp' ? '项目文件 .fsp' : '记录报告 .html'));
+  } catch (e) { toast('分享失败：' + errText(e), true); }
 }
 function openExportModal(r){
   modalResolve = null;
@@ -1490,6 +1540,7 @@ document.addEventListener('click', async e => {
       case 'sketch-redo': syncSketchName(); sketchRedo(); return;
       case 'sketch-clear': await clearSketchFlow(); return;
       case 'sketch-export': await exportSketchEditorPng(); return;
+      case 'sketch-share': if (el.dataset.id) await shareSketchById(el.dataset.id); else await shareSketchEditorPng(); return;
       case 'sketch-save': await saveSketchEditor(); return;
       case 'sketch-close': await closeSketchEditor(); return;
       case 'kp-add': openKpModal(null); return;
@@ -1502,7 +1553,9 @@ document.addEventListener('click', async e => {
       case 'kp-digest': openKpDigestModal(); return;
       case 'kp-copy-digest': await copyKpDigest(); return;
       case 'kp-export-txt': await exportKpTxt(); return;
+      case 'kp-share-txt': await shareKpTxt(); return;
       case 'save-phone': await saveToPhone(el.dataset.kind); return;
+      case 'share-wechat': await shareProjectToWechat(el.dataset.kind); return;
       case 'lan-export': await exportToLan(el.dataset.kind); return;
       case 'push-copy': await pushCopy(ST.curId); return;
       case 'copy-log': await showLocalLog(ST.curId, (ST.proj && ST.proj.projectName) || ''); return;

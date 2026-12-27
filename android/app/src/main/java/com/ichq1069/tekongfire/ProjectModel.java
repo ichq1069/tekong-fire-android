@@ -17,8 +17,8 @@ import java.util.Map;
  */
 public final class ProjectModel {
     public static final String APP_NAME = "特控火调勘查通";
-    public static final String ANDROID_VERSION = "1.1.0";
-    public static final String VERSION_DISPLAY = "Version: v1.1.0-ANDROID";
+    public static final String ANDROID_VERSION = "1.2.0";
+    public static final String VERSION_DISPLAY = "Version: v1.2.0-ANDROID";
     public static final String APP_AUTHOR = "刘灿";
     public static final String APP_COPYRIGHT = "© 2026 Teko（特控）版权所有  作者：刘灿";
 

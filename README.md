@@ -1,4 +1,4 @@
-# 特控火调勘查通 · 安卓版 v1.1.0
+# 特控火调勘查通 · 安卓版 v1.2.0
 
 与电脑端「特控火调勘查通」v3.1.x 同一局域网互通（协议兼容 PC 端 `lan_share.py`：HTTP 48765 / UDP 48766 / 版本乐观锁）。
 
@@ -18,6 +18,7 @@
   - **共享项目到局域网**：手机作为 LAN 节点（HTTP 48765 + UDP 48766 信标），PC 端「局域网空间」可自动发现并「导入到本机」；
   - **生成局域网下载链接**：项目 `.fsp` / 记录报告 `.html` / 图纸 `.png` 通过手机临时 HTTP 服务提供下载（`/export/<token>/<文件名>`），同一 Wi‑Fi 的电脑浏览器打开即可下载；`http://<手机IP>:48765/` 为下载与共享项目首页。
 - **导出到手机**：通过系统文件保存（SAF）保存 `.fsp` / `.html` 报告 / 图纸 `.png`。
+- **分享到微信（v1.2.0 新增）**：导出页的 `.fsp` / 记录报告 `.html` / 图纸 `.png`、草图 PNG、关键点要点 TXT，生成后可直接调起微信（`ACTION_SEND` 指定 `com.tencent.mm` + FileProvider 缓存文件，接口 `shareFile`），发送给好友或群聊，无需先保存到手机再在微信里找文件；未安装微信或微信不接收该文件类型时自动回退系统分享面板。
 
 ## 不包含（请在电脑端完成）
 
@@ -37,10 +38,18 @@
 
 ```bash
 gradle -p android :app:assembleRelease
-# 产物：android/app/build/outputs/apk/release/app-release.apk（未配置 keystore 时回退 debug 签名）
+# 产物：android/app/build/outputs/apk/release/app-release.apk（未配置 keystore 时回退 debug 签名，仅用于本地调试）
 ```
 
 配置发布签名（环境变量）：`ANDROID_KEYSTORE_FILE`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`。
+
+### 签名密钥（统一固定）
+
+自 **v1.2.0** 起，本仓库的所有构建统一使用同一把固定的发布签名密钥（PKCS12，别名 `tekongfire`，证书 SHA-256 `87d8bcec57efb2d562bc444dda8ee74e98f91c0211b89b35b34009fc0e3c6081`），因此 **v1.2.0 及以后版本可直接覆盖安装升级，无需卸载、数据保留**。
+
+- GitHub Actions 通过仓库 Secrets 注入：`ANDROID_KEYSTORE_B64`（keystore 文件 base64）、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`；工作流构建后会打印 APK 签名证书 SHA-256 便于核对（应与上面的指纹一致）。
+- keystore 文件与密码只保存在本地 `D:\AI\chaxun\.keys\`（仓库之外，不提交、不公开）；丢失后新版本将无法覆盖安装旧版本。
+- 历史 v1.0.0、v1.1.0 是 CI 每次随机生成的 debug 签名（证书 SHA-256 分别 `4c735bff…` 与 `5847890a…`，彼此不同），**从 v1.0.0 / v1.1.0 升级到 v1.2.0 需先卸载旧版一次再安装**（卸载会清除本机数据库，请先导出 `.fsp` 或回传电脑端）。
 
 ## 局域网协议兼容清单（对应 PC `lan_share.py`）
 
@@ -61,4 +70,5 @@ gradle -p android :app:assembleRelease
 - 局域网共享服务默认关闭；开启后仅在同一局域网监听 48765/48766，关闭即停止。
 - 麦克风权限：仅在关键点录制的首次点击时由系统弹窗申请（`RECORD_AUDIO`）；录音文件保存在项目 JSON 内，随 `.fsp` / 局域网共享传递，不上传互联网。
 - 语音转文字：调用手机已安装的系统语音识别服务（`RecognizerIntent`）；若设备没有可用识别服务，会提示改用文字输入或录音。
+- 分享到微信：仅通过系统 `ACTION_SEND` 把您主动点击分享的单个导出文件临时写入应用缓存（`cache/share/`，下次分享前清理）并授予读取 URI 权限；不联网、不自动上传，是否发送完全由您在微信中决定。
 - 不包含任何硬编码密钥。
