@@ -535,14 +535,25 @@ async function deleteEventFlow(id){
   render(); await flushSave(true); toast('已删除事件');
 }
 
-/* ------------------------------ 现场照片 ------------------------------ */
+/* ------------------------------ 现场照片（原生相机 + 拍摄方位） ------------------------------ */
+/* 与电脑端「素材库 → 拍摄方向」完全一致的 10 个选项；导入电脑端后素材库直接显示方位 */
+const PHOTO_DIRECTIONS = ['由东向西', '由西向东', '由南向北', '由北向南', '由东北向西南', '由西南向东北', '由西北向东南', '由东南向西北', '由上至下', '由下至上'];
+function photoDirOptions(cur){
+  const v = String(cur || '');
+  let opts = '<option value="">未设置</option>';
+  let found = false;
+  PHOTO_DIRECTIONS.forEach(d => { if (d === v) found = true; opts += '<option value="' + esc(d) + '"' + (d === v ? ' selected' : '') + '>' + esc(d) + '</option>'; });
+  if (v && !found) opts += '<option value="' + esc(v) + '" selected>' + esc(v) + '</option>';
+  return opts;
+}
 function photosHtml(photos){
   const grid = photos.length ? '<div class="photo-grid">' + photos.map(ph =>
     '<div class="photo-cell" data-act="view-photo" data-id="' + esc(ph.id) + '"><img src="' + (ph.thumb || ph.dataUrl || '') + '" alt="">' +
+    (ph.direction ? '<span class="photo-dir" title="拍摄方位：' + esc(ph.direction) + '">' + esc(ph.direction) + '</span>' : '') +
     '<span class="photo-count">' + esc(fmtBytes(ph.size || 0)) + '</span>' + (ph.caption ? '<span class="photo-cap">' + esc(ph.caption) + '</span>' : '') + '</div>').join('') + '</div>'
     : '<div class="empty small"><div class="empty-ico">📷</div><div class="empty-title">还没有现场照片</div><div class="empty-sub">拍摄或从相册选择照片，自动压缩后保存到项目，可随项目回传电脑端。</div></div>';
   return '<div class="photo-actions"><button type="button" class="btn primary" data-act="add-photo" data-source="camera">📷 拍照</button><button type="button" class="btn" data-act="add-photo" data-source="gallery">🖼 从相册选择</button></div>' +
-    grid + '<p class="hint">照片压缩为 JPEG（最长边 1600 像素）存入项目，随 .fsp 项目文件与局域网共享传递；电脑端保留数据，安卓端可查看并导出记录报告。</p>';
+    grid + '<p class="hint">照片压缩为 JPEG（最长边 1600 像素）存入项目，随 .fsp 项目文件与局域网共享传递；「拍照」调用系统原生相机，并按手机指南针自动记录拍摄方位（与电脑端素材库的拍摄方向同一组选项，可点照片修改）；导入电脑端后照片与方位直接载入素材库。</p>';
 }
 async function addPhotoFlow(source){
   try {
@@ -552,7 +563,8 @@ async function addPhotoFlow(source){
     const m = ensureMobile(ST.proj); m.photos = m.photos || [];
     (r.photos || []).forEach(ph => m.photos.push(ph));
     render(); await flushSave(true);
-    if (r.photos && r.photos.length) toast('已添加 ' + r.photos.length + ' 张照片');
+    const firstDir = (r.photos || []).map(x => x && x.direction).find(Boolean);
+    if (r.photos && r.photos.length) toast('已添加 ' + r.photos.length + ' 张照片' + (firstDir ? '（拍摄方位：' + firstDir + '）' : ''));
     if (JSON.stringify(ST.proj).length > 42 * 1024 * 1024) toast('项目体积较大，局域网传输可能变慢，建议控制照片数量', true);
   } catch (e) { toast('添加照片失败：' + errText(e), true); }
 }
@@ -560,14 +572,19 @@ function openPhotoModal(id){
   const photos = ensureMobile(ST.proj).photos || []; const ph = photos.find(x => x.id === id); if (!ph) return;
   ST.photoModalId = id; modalResolve = null;
   openModal(modalHead('现场照片') + '<div class="modal-body"><div class="photo-full"><img src="' + ph.dataUrl + '" alt=""></div>' +
+    field('拍摄方位', '<select id="phDirection" class="input">' + photoDirOptions(ph.direction) + '</select>') +
     field('照片说明', '<input id="phCaption" class="input" value="' + esc(ph.caption || '') + '" placeholder="拍摄位置 / 内容说明">') +
-    '<p class="hint">' + esc(fmtDateTime(ph.addedAt)) + ' · ' + esc(ph.width || '') + '×' + esc(ph.height || '') + ' · ' + esc(fmtBytes(ph.size || 0)) + '</p></div>' +
-    '<div class="modal-foot"><button type="button" class="btn danger-ghost" data-act="photo-delete">删除</button><button type="button" class="btn" data-act="modal-close">关闭</button><button type="button" class="btn primary" data-act="photo-save">保存说明</button></div>', { focus: false });
+    '<p class="hint">' + esc(fmtDateTime(ph.addedAt)) + ' · ' + esc(ph.width || '') + '×' + esc(ph.height || '') + ' · ' + esc(fmtBytes(ph.size || 0)) + (ph.azimuth != null ? ' · 指南针方位角 ' + esc(ph.azimuth) + '°' : '') + '</p>' +
+    '<p class="hint">拍摄方位与电脑端「素材库 → 拍摄方向」为同一组 10 个选项：拍照时已按手机朝向自动预填，可在此手动调整；导入电脑端后自动在素材库显示。</p></div>' +
+    '<div class="modal-foot"><button type="button" class="btn danger-ghost" data-act="photo-delete">删除</button><button type="button" class="btn" data-act="modal-close">关闭</button><button type="button" class="btn primary" data-act="photo-save">保存</button></div>', { focus: false });
 }
 async function savePhotoCaption(){
   const id = ST.photoModalId; const photos = ensureMobile(ST.proj).photos || []; const ph = photos.find(x => x.id === id);
-  if (ph) ph.caption = ($('phCaption') && $('phCaption').value || '').trim();
-  closeModal(null); render(); await flushSave(true); toast('照片说明已保存');
+  if (ph) {
+    ph.caption = ($('phCaption') && $('phCaption').value || '').trim();
+    const sel = $('phDirection'); if (sel) ph.direction = String(sel.value || '').trim();
+  }
+  closeModal(null); render(); await flushSave(true); toast('照片信息已保存');
 }
 async function deletePhotoFlow(){
   const id = ST.photoModalId; closeModal(null);
@@ -1045,7 +1062,10 @@ function buildReportHtml(){
   const p = ST.proj || {}; const m = ensureMobile(p);
   const evs = getEvents(p); const photos = m.photos || []; const sketches = m.sketches || []; const keyPoints = kpSorted(m);
   const rows = evs.map((ev, i) => '<tr><td>' + (i + 1) + '</td><td>' + esc(fmtTimeline(ev.time)) + '</td><td>' + esc(ev.content || '').replace(/\n/g, '<br>') + '</td><td>' + esc(ev.source || '') + '</td></tr>').join('');
-  const photoHtml = photos.map(ph => '<figure><img src="' + ph.dataUrl + '" alt=""><figcaption>' + esc(ph.caption || ph.name || '') + '</figcaption></figure>').join('');
+  const photoHtml = photos.map(ph => {
+    const cap = [ph.caption || ph.name || '', ph.direction ? ('拍摄方位：' + ph.direction) : ''].filter(Boolean).join(' · ');
+    return '<figure><img src="' + ph.dataUrl + '" alt=""><figcaption>' + esc(cap) + '</figcaption></figure>';
+  }).join('');
   let sketchHtml = '';
   try {
     sketchHtml = sketches.map(sk => '<figure><img src="' + sketchToDataUrl(sk, 1200, 900) + '" alt=""><figcaption>' + esc(sk.name || '现场草图') + ' · ' + esc(fmtDateTime(sk.updatedAt || sk.createdAt)) + '</figcaption></figure>').join('');
@@ -1067,7 +1087,7 @@ function buildReportHtml(){
     '<h2>五、现场勘验关键点（' + keyPoints.length + ' 条）</h2>' + (keyPoints.length ? '<table><thead><tr><th style="width:36px">序号</th><th style="width:76px">类别</th><th style="width:100px">位置 / 区域</th><th>关键点描述</th><th style="width:70px">语音</th></tr></thead><tbody>' + kpRows + '</tbody></table>' : '<p class="sub">暂无关键点记录。</p>') +
     '<h2>六、现场备注</h2>' + (m.notes ? '<div class="note">' + esc(m.notes) + '</div>' : '<p class="sub">无。</p>') +
     statsLine +
-    '<div class="foot">由「特控火调勘查通 · 安卓版 v' + esc((ST.info && ST.info.version) || '1.2.0') + '」生成 · ' + esc(APP_COPYRIGHT) + '</div></body></html>';
+    '<div class="foot">由「特控火调勘查通 · 安卓版 v' + esc((ST.info && ST.info.version) || '1.3.0') + '」生成 · ' + esc(APP_COPYRIGHT) + '</div></body></html>';
 }
 
 function exportHtml(p, m){

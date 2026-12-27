@@ -10,6 +10,10 @@ import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Matrix;
+import android.hardware.Sensor;
+import android.hardware.SensorEvent;
+import android.hardware.SensorEventListener;
+import android.hardware.SensorManager;
 import android.media.ExifInterface;
 import android.media.MediaRecorder;
 import android.net.Uri;
@@ -60,6 +64,20 @@ public class AppApi {
     private long recStartedAt = 0L;
     private boolean recActive = false;
 
+    /** 与电脑端素材库「拍摄方向」完全一致的 8 个水平方位（按相机朝向自北顺时针）。 */
+    private static final String[] CAM_DIR8 = {
+            "由南向北", "由西南向东北", "由西向东", "由西北向东南",
+            "由北向南", "由东北向西南", "由东向西", "由东南向西北"
+    };
+    private SensorManager sensorMgr;
+    private SensorEventListener azListener;
+    private volatile float camHeading = Float.NaN; // 相机水平朝向 0..360（自北顺时针），NaN=未知
+    private volatile float camTiltZ = 0f;          // 相机朝向（-Z）的世界 Z 分量：-1 向下、+1 向上
+    private final float[] azAccel = new float[3];
+    private final float[] azMag = new float[3];
+    private boolean azHasAccel = false;
+    private boolean azHasMag = false;
+
     private static class Pending {
         CompletableFuture<JSONObject> future;
         String kind;
@@ -88,6 +106,7 @@ public class AppApi {
     }
 
     public void shutdown() {
+        stopAzimuthTracking();
         try {
             if (recActive && recorder != null) {
                 try { recorder.stop(); } catch (Exception ignore) {}
@@ -422,6 +441,14 @@ public class AppApi {
     private JSONObject pickPhoto(JSONObject args) {
         String source = args.optString("source", "gallery");
         boolean camera = "camera".equals(source);
+        if (camera) {
+            try {
+                Intent probe = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
+                if (probe.resolveActivity(activity.getPackageManager()) == null) {
+                    return err("当前手机没有可用的系统相机应用，请改用「从相册选择」");
+                }
+            } catch (Exception ignore) {}
+        }
         CompletableFuture<JSONObject> fut = begin(camera ? "camera" : "photo_gallery");
         if (camera) {
             File dir = new File(activity.getCacheDir(), "cam");
@@ -433,6 +460,7 @@ public class AppApi {
             it.putExtra(MediaStore.EXTRA_OUTPUT, uri);
             it.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_READ_URI_PERMISSION);
             it.setClipData(ClipData.newRawUri("output", uri));
+            startAzimuthTracking();
             launch(it, REQ_CAMERA);
         } else {
             Intent it = new Intent(Intent.ACTION_GET_CONTENT);
@@ -441,7 +469,9 @@ public class AppApi {
             it.addCategory(Intent.CATEGORY_OPENABLE);
             launch(Intent.createChooser(it, "选择现场照片"), REQ_PICK_PHOTO);
         }
-        return waitFuture(fut);
+        JSONObject out = waitFuture(fut);
+        if (!out.optBoolean("ok", false)) stopAzimuthTracking();
+        return out;
     }
 
     private JSONObject importProjectFile() {
@@ -594,12 +624,20 @@ public class AppApi {
                     res.put("ok", false).put("cancelled", true);
                 }
             } else if (requestCode == REQ_CAMERA) {
+                float heading = camHeading;
+                float tiltZ = camTiltZ;
+                stopAzimuthTracking();
                 if (resultCode == Activity.RESULT_OK) {
                     File f = new File(p.cameraPath);
                     if (!f.exists() || f.length() == 0) {
                         res.put("ok", false).put("error", "未获取到照片（相机可能被取消）");
                     } else {
                         JSONObject ph = compressFile(f, "现场照片_" + System.currentTimeMillis() + ".jpg");
+                        if (ph != null) {
+                            String camDir = directionFromCamera(heading, tiltZ);
+                            if (camDir != null) ph.put("direction", camDir);
+                            if (!Float.isNaN(heading)) ph.put("azimuth", Math.round(heading) % 360);
+                        }
                         JSONArray arr = new JSONArray();
                         if (ph != null) arr.put(ph);
                         if (arr.length() == 0) res.put("ok", false).put("error", "照片读取失败");
@@ -912,6 +950,93 @@ public class AppApi {
         ph.put("thumb", "data:image/jpeg;base64," + Base64.encodeToString(tbo.toByteArray(), Base64.NO_WRAP));
         bmp.recycle();
         return ph;
+    }
+
+    /* ============================== 相机拍摄方位（指南针） ============================== */
+
+    /** 调起系统相机前开始监听方向传感器；返回相机结果时读取（无需任何权限）。 */
+    private void startAzimuthTracking() {
+        stopAzimuthTracking();
+        camHeading = Float.NaN;
+        camTiltZ = 0f;
+        azHasAccel = false;
+        azHasMag = false;
+        try {
+            if (sensorMgr == null) sensorMgr = (SensorManager) activity.getSystemService(Context.SENSOR_SERVICE);
+            if (sensorMgr == null) return;
+            final Sensor rot = sensorMgr.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR);
+            azListener = new SensorEventListener() {
+                @Override
+                public void onSensorChanged(SensorEvent ev) {
+                    try {
+                        if (rot != null) {
+                            float[] rm = new float[9];
+                            SensorManager.getRotationMatrixFromVector(rm, ev.values);
+                            updateCameraDir(rm);
+                        } else {
+                            if (ev.sensor.getType() == Sensor.TYPE_ACCELEROMETER) {
+                                System.arraycopy(ev.values, 0, azAccel, 0, 3);
+                                azHasAccel = true;
+                            } else if (ev.sensor.getType() == Sensor.TYPE_MAGNETIC_FIELD) {
+                                System.arraycopy(ev.values, 0, azMag, 0, 3);
+                                azHasMag = true;
+                            }
+                            if (azHasAccel && azHasMag) {
+                                float[] rm = new float[9];
+                                if (SensorManager.getRotationMatrix(rm, null, azAccel, azMag)) updateCameraDir(rm);
+                            }
+                        }
+                    } catch (Exception ignore) {}
+                }
+                @Override
+                public void onAccuracyChanged(Sensor sensor, int accuracy) {}
+            };
+            if (rot != null) {
+                sensorMgr.registerListener(azListener, rot, SensorManager.SENSOR_DELAY_UI);
+            } else {
+                Sensor acc = sensorMgr.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
+                Sensor mag = sensorMgr.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD);
+                if (acc != null && mag != null) {
+                    sensorMgr.registerListener(azListener, acc, SensorManager.SENSOR_DELAY_UI);
+                    sensorMgr.registerListener(azListener, mag, SensorManager.SENSOR_DELAY_UI);
+                } else {
+                    azListener = null;
+                }
+            }
+        } catch (Exception ignore) {}
+    }
+
+    private void stopAzimuthTracking() {
+        try {
+            if (sensorMgr != null && azListener != null) sensorMgr.unregisterListener(azListener);
+        } catch (Exception ignore) {}
+        azListener = null;
+    }
+
+    /**
+     * 由旋转矩阵求后置相机指向：设备 +Z（屏幕法线）指向用户，相机方向为 -Z；
+     * 世界坐标 X 东、Y 北、Z 上，故相机方向 = (-R[2], -R[5], -R[8])。
+     */
+    private void updateCameraDir(float[] rm) {
+        if (rm == null || rm.length < 9) return;
+        float cx = -rm[2], cy = -rm[5], cz = -rm[8];
+        camTiltZ = cz;
+        if (Math.abs(cz) > 0.72f) { camHeading = Float.NaN; return; } // 俯拍 / 仰拍：无水平方位
+        double deg = Math.toDegrees(Math.atan2(cx, cy));
+        if (deg < 0) deg += 360.0;
+        camHeading = (float) deg;
+    }
+
+    /** 方位角 + 倾角 → 电脑端素材库「拍摄方向」同款文案；无法判断时返回 null。 */
+    private static String directionFromCamera(float heading, float tiltZ) {
+        if (!Float.isNaN(heading)) {
+            double h = ((heading % 360.0) + 360.0) % 360.0;
+            int idx = (int) Math.floor((h + 22.5) / 45.0) % 8;
+            return CAM_DIR8[idx];
+        }
+        if (tiltZ <= -0.72f) return "由上至下";
+        if (tiltZ >= 0.72f) return "由下至上";
+        return null;
     }
 
     private static String safeFilename(String name) {
