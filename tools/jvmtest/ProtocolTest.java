@@ -244,8 +244,10 @@ public class ProtocolTest {
             JSONObject pushed = svc.pushShare(selfId, "p_abc123", baseJson, 2, "客户端推送");
             ok(pushed.optBoolean("ok"), "pushShare ok");
             eq(pushed.optInt("shareRev"), 3, "pushShare rev=3");
-            JSONObject stale = svc.pushShare(selfId, "p_abc123", baseJson, 2, "过期推送");
+            String staleJson = baseJson.replace("测试项目", "测试项目-过期修改");
+            JSONObject stale = svc.pushShare(selfId, "p_abc123", staleJson, 2, "过期推送");
             ok(stale.optBoolean("conflict"), "pushShare stale baseRev -> conflict");
+            eq(stale.optInt("shareRev"), 3, "pushShare conflict shareRev=3");
             JSONObject fetchedLog = svc.fetchLog(selfId, "p_abc123");
             ok(fetchedLog.optBoolean("ok"), "fetchLog ok");
 

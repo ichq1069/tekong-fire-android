@@ -177,10 +177,11 @@ function scheduleSave(){
   clearTimeout(ST.saveTimer);
   ST.saveTimer = setTimeout(() => { ST.saveTimer = null; saveProject(false); }, 900);
 }
-async function flushSave(){
+async function flushSave(force){
   clearTimeout(ST.saveTimer); ST.saveTimer = null;
   if (!ST.curId || !ST.proj) return;
   for (let i = 0; i < 40 && ST.saving; i++) await new Promise(r => setTimeout(r, 50));
+  if (force) ST.dirty = true;
   if (ST.dirty) await saveProject(false);
 }
 async function saveProject(force){
@@ -510,14 +511,14 @@ async function saveEventFromModal(id){
   ST.proj.timeline.events = evs;
   closeModal(null);
   render();
-  await flushSave();
+  await flushSave(true);
 }
 async function deleteEventFlow(id){
   const evs = getEvents(ST.proj); const ev = evs.find(x => x.id === id); if (!ev) return;
   const ok = await confirmBox('删除时间线事件', '确定删除这条事件吗？\n\n' + String(ev.content || '').slice(0, 80), '删除', '取消');
   if (!ok) return;
   ST.proj.timeline.events = evs.filter(x => x.id !== id);
-  render(); await flushSave(); toast('已删除事件');
+  render(); await flushSave(true); toast('已删除事件');
 }
 
 /* ------------------------------ 现场照片 ------------------------------ */
@@ -536,7 +537,7 @@ async function addPhotoFlow(source){
     if (!r.ok) { toast('添加照片失败：' + ((r && r.error) || '未知错误'), true); return; }
     const m = ensureMobile(ST.proj); m.photos = m.photos || [];
     (r.photos || []).forEach(ph => m.photos.push(ph));
-    render(); await flushSave();
+    render(); await flushSave(true);
     if (r.photos && r.photos.length) toast('已添加 ' + r.photos.length + ' 张照片');
     if (JSON.stringify(ST.proj).length > 42 * 1024 * 1024) toast('项目体积较大，局域网传输可能变慢，建议控制照片数量', true);
   } catch (e) { toast('添加照片失败：' + errText(e), true); }
@@ -549,17 +550,17 @@ function openPhotoModal(id){
     '<p class="hint">' + esc(fmtDateTime(ph.addedAt)) + ' · ' + esc(ph.width || '') + '×' + esc(ph.height || '') + ' · ' + esc(fmtBytes(ph.size || 0)) + '</p></div>' +
     '<div class="modal-foot"><button type="button" class="btn danger-ghost" data-act="photo-delete">删除</button><button type="button" class="btn" data-act="modal-close">关闭</button><button type="button" class="btn primary" data-act="photo-save">保存说明</button></div>', { focus: false });
 }
-function savePhotoCaption(){
+async function savePhotoCaption(){
   const id = ST.photoModalId; const photos = ensureMobile(ST.proj).photos || []; const ph = photos.find(x => x.id === id);
   if (ph) ph.caption = ($('phCaption') && $('phCaption').value || '').trim();
-  closeModal(null); render(); flushSave(); toast('照片说明已保存');
+  closeModal(null); render(); await flushSave(true); toast('照片说明已保存');
 }
 async function deletePhotoFlow(){
   const id = ST.photoModalId; closeModal(null);
   const ok = await confirmBox('删除照片', '确定删除这张照片吗？此操作不可撤销。', '删除', '取消');
   if (!ok) return;
   const m = ensureMobile(ST.proj); m.photos = (m.photos || []).filter(x => x.id !== id);
-  render(); await flushSave(); toast('已删除照片');
+  render(); await flushSave(true); toast('已删除照片');
 }
 
 /* ------------------------------ 导出 / 报告 ------------------------------ */
