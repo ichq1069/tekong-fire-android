@@ -306,7 +306,7 @@ public final class ProjectModel {
                 out.put("error", e.getMessage() == null ? "项目内容解析失败" : e.getMessage());
             }
         } catch (Exception e) {
-            out.put("error", String.valueOf(e.getMessage()));
+            try { out.put("error", String.valueOf(e.getMessage())); } catch (Exception ignore) {}
         }
         return out;
     }
