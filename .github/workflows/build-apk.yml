@@ -1,0 +1,86 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Protocol test (JVM)
+        run: |
+          set -e
+          mkdir -p build-jvm
+          curl -fsSL --retry 3 -o build-jvm/json.jar https://repo1.maven.org/maven2/org/json/json/20240303/json-20240303.jar
+          javac -encoding UTF-8 -cp build-jvm/json.jar -d build-jvm \
+            android/app/src/main/java/com/ichq1069/tekongfire/ProjectModel.java \
+            android/app/src/main/java/com/ichq1069/tekongfire/ShareStore.java \
+            android/app/src/main/java/com/ichq1069/tekongfire/LanShareService.java \
+            tools/jvmtest/ProtocolTest.java
+          java -cp "build-jvm:build-jvm/json.jar" ProtocolTest
+
+      - name: Syntax check web UI
+        run: |
+          node --check android/app/src/main/assets/www/app.js
+          node --check android/app/src/main/assets/www/js/core.js
+          node --check android/app/src/main/assets/www/js/render.js
+
+      - name: Build APK
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -e
+          if [ -n "$ANDROID_KEYSTORE_B64" ]; then
+            echo "$ANDROID_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.p12"
+            export ANDROID_KEYSTORE_FILE="$RUNNER_TEMP/release.p12"
+            echo "签名：使用仓库 Secrets 中的固定 keystore（release 签名）"
+          else
+            echo "签名：未配置 Secrets，使用 debug 签名（可直接安装，但升级覆盖需同签名）"
+          fi
+          gradle -p android :app:assembleRelease --no-daemon --stacktrace
+          ls -l android/app/build/outputs/apk/release/
+
+      - name: Package artifact
+        run: |
+          set -e
+          APK=$(ls android/app/build/outputs/apk/release/*.apk | head -1)
+          mkdir -p dist-apk
+          cp "$APK" "dist-apk/特控火调勘查通_安卓版_v1.0.0.apk"
+          cd dist-apk
+          sha256sum *.apk | tee sha256.txt
+          ls -l
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tekong-fire-android-apk-${{ github.run_number }}
+          path: dist-apk/
+          if-no-files-found: error
+          retention-days: 30

@@ -1,0 +1,18 @@
+# build outputs
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+dist/
+dist-apk/
+*.apk
+*.aab
+
+# ide
+.idea/
+*.iml
+
+# temp
+__pycache__/
+*.pyc
+_selftest_out/

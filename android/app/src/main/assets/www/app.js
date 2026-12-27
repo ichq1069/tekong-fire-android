@@ -1,0 +1,1118 @@
+'use strict';
+
+/* ======================================================================
+ * 特控火调勘查通 · 安卓版 移动端 UI
+ * - 通过本机回环服务 /api/app/* 与 Android 原生层交互（避免 Binder 大小限制）
+ * - 项目 JSON 与 PC 端 v3.x 兼容；局域网协议与 PC 端 lan_share.py 一致
+ * ====================================================================== */
+
+const TOKEN = (document.querySelector('meta[name="tk-token"]') || {}).content || '';
+const APP_COPYRIGHT = '© 2026 Teko（特控）版权所有  作者：刘灿';
+const SOURCES = ['接警记录', '现场勘验', '询问笔录', '监控视频', '证人证言', '物证鉴定', '书证', '视频分析', '其他'];
+
+const ST = {
+  view: 'home', tab: 'overview',
+  projects: [], info: null, lan: null, settings: null,
+  curId: null, curMeta: null, proj: null, baseRev: null,
+  dirty: false, saving: false, saveTimer: null, savedAt: 0,
+  drawPage: 'plan', drawCache: {}, drawLoadingFor: null, zoom: 1,
+  modal: false, photoModalId: null, viewerSeq: 0, viewerPending: {}, lastLanSig: ''
+};
+
+/* ------------------------------ 基础工具 ------------------------------ */
+function $(id){ return document.getElementById(id); }
+function esc(s){ return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c])); }
+function pad2(n){ return String(n).padStart(2, '0'); }
+function fmtDateTime(ms){ if (!ms) return '—'; const d = new Date(Number(ms)); if (isNaN(d.getTime())) return '—'; return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes()); }
+function fmtShort(ms){ if (!ms) return ''; const d = new Date(Number(ms)); if (isNaN(d.getTime())) return ''; return (d.getMonth() + 1) + '月' + d.getDate() + '日 ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes()); }
+function fmtHM(ms){ if (!ms) return ''; const d = new Date(Number(ms)); return pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds()); }
+function fmtBytes(n){ n = Number(n) || 0; if (n < 1024) return n + ' B'; if (n < 1048576) return (n / 1024).toFixed(1) + ' KB'; return (n / 1048576).toFixed(1) + ' MB'; }
+function safeFilename(s){ return String(s || '导出文件').replace(/[\\/:*?"<>|\r\n\t]/g, '_').replace(/^[. ]+|[. ]+$/g, '').slice(0, 100) || '导出文件'; }
+function newLocalId(prefix){ return prefix + Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
+function errText(e){ return (e && e.message) ? e.message : String(e || '未知错误'); }
+
+async function api(action, args){
+  const res = await fetch('/api/app/' + action, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-TK-Token': TOKEN },
+    body: JSON.stringify(args || {})
+  });
+  if (res.status === 403) throw new Error('本机会话已失效，请重新打开应用');
+  let data;
+  try { data = await res.json(); } catch (e) { throw new Error('本机服务响应异常'); }
+  return data;
+}
+
+function toast(msg, isErr){
+  const box = $('toastRoot');
+  if (!box) return;
+  const el = document.createElement('div');
+  el.className = 'toast' + (isErr ? ' err' : '');
+  el.textContent = String(msg == null ? '' : msg);
+  box.appendChild(el);
+  setTimeout(() => { el.classList.add('out'); setTimeout(() => { try { el.remove(); } catch (e) {} }, 260); }, 2800);
+  while (box.children.length > 3) box.removeChild(box.firstChild);
+}
+
+/* ------------------------------ 弹层 ------------------------------ */
+let modalResolve = null;
+let modalAfterClose = null;
+
+function openModal(html, opts){
+  opts = opts || {};
+  ST.modal = true;
+  modalAfterClose = opts.onClose || null;
+  const sheetCls = 'modal-sheet' + (opts.cls ? ' ' + opts.cls : '');
+  $('modalRoot').innerHTML = '<div class="modal-mask" data-act="modal-mask"><div class="' + sheetCls + '" role="dialog" aria-modal="true">' + html + '</div></div>';
+  if (opts.focus !== false) {
+    const inp = document.querySelector('#modalRoot input:not([type=checkbox]), #modalRoot textarea, #modalRoot select');
+    if (inp) setTimeout(() => { try { inp.focus(); } catch (e) {} }, 90);
+  }
+}
+function closeModal(result){
+  ST.modal = false;
+  $('modalRoot').innerHTML = '';
+  const r = modalResolve; modalResolve = null;
+  if (r) { try { r(result === undefined ? null : result); } catch (e) {} }
+  if (modalAfterClose) { const f = modalAfterClose; modalAfterClose = null; try { f(); } catch (e) {} }
+}
+function modalHead(title){ return '<div class="modal-head"><h3>' + esc(title) + '</h3><button type="button" class="icon-btn" data-act="modal-close" aria-label="关闭">✕</button></div>'; }
+function modalFoot(inner){ return '<div class="modal-foot">' + inner + '</div>'; }
+function field(label, inner){ return '<label class="field"><span class="field-label">' + esc(label) + '</span>' + inner + '</label>'; }
+
+function confirmBox(title, message, okText, cancelText){
+  return new Promise(resolve => {
+    modalResolve = resolve;
+    openModal(modalHead(title) + '<div class="modal-body"><p class="modal-msg">' + esc(message).replace(/\n/g, '<br>') + '</p></div>' +
+      modalFoot('<button type="button" class="btn" data-act="modal-cancel">' + esc(cancelText || '取消') + '</button><button type="button" class="btn primary" data-act="modal-ok">' + esc(okText || '确定') + '</button>'), { focus: false });
+  });
+}
+function promptBox(title, label, def, opts){
+  opts = opts || {};
+  return new Promise(resolve => {
+    modalResolve = resolve;
+    openModal(modalHead(title) + '<div class="modal-body">' +
+      '<label class="field-label">' + esc(label) + '</label>' +
+      '<input id="promptInput" class="input" type="text" value="' + esc(def || '') + '" placeholder="' + esc(opts.placeholder || '') + '" autocomplete="off">' +
+      (opts.hint ? '<p class="hint">' + esc(opts.hint) + '</p>' : '') +
+      '</div>' + modalFoot('<button type="button" class="btn" data-act="prompt-cancel">取消</button><button type="button" class="btn primary" data-act="prompt-ok">确定</button>'));
+    const inp = $('promptInput');
+    if (inp) inp.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); submitPrompt(); } });
+  });
+}
+function submitPrompt(){ const inp = $('promptInput'); closeModal(inp ? inp.value : null); }
+
+function conflictDialog(res){
+  return new Promise(resolve => {
+    modalResolve = resolve;
+    openModal(modalHead('共享项目版本冲突') +
+      '<div class="modal-body"><p class="modal-msg">共享项目已被其他设备更新到第 ' + esc(res && res.shareRev != null ? res.shareRev : '?') + ' 版，本机修改基于旧版本。</p>' +
+      '<p class="hint">为避免覆盖他人修改：建议重新加载最新版本（本机未上传的修改会丢弃）；如确认本机内容有效，也可覆盖保存为新版本。</p></div>' +
+      '<div class="modal-foot col"><button type="button" class="btn primary" data-act="conflict-reload">重新加载最新版本（推荐）</button>' +
+      '<button type="button" class="btn danger-ghost" data-act="conflict-overwrite">仍然覆盖保存</button>' +
+      '<button type="button" class="btn" data-act="modal-close">取消</button></div>', { focus: false });
+  });
+}
+
+/* ------------------------------ 项目 JSON 辅助 ------------------------------ */
+function ensureMobile(p){
+  if (!p) return { unit: '', address: '', fireTime: '', investigator: '', notes: '', photos: [] };
+  p.appMeta = (p.appMeta && typeof p.appMeta === 'object') ? p.appMeta : {};
+  let m = p.appMeta.mobile;
+  if (!m || typeof m !== 'object') m = p.appMeta.mobile = {};
+  ['unit', 'address', 'fireTime', 'investigator', 'notes'].forEach(k => { if (typeof m[k] !== 'string') m[k] = ''; });
+  if (!Array.isArray(m.photos)) m.photos = [];
+  return m;
+}
+function getEvents(p){ const tl = p && p.timeline; return (tl && Array.isArray(tl.events)) ? tl.events.filter(e => e && typeof e === 'object') : []; }
+function normTimelineTime(t){
+  let s = String(t == null ? '' : t).trim().replace(/\//g, '-').replace(' ', 'T');
+  if (!s) return '';
+  const m = s.match(/^(?:\d{4}-)?(\d{1,2})-(\d{1,2})(?:T(\d{1,2}):(\d{1,2})(?::(\d{1,2})(?:\.(\d{1,3}))?)?)?/);
+  if (m) {
+    const pad = (n, w) => String(n == null ? 0 : n).padStart(w || 2, '0').slice(0, w || 2);
+    let ms = m[6] || ''; while (ms.length < 3) ms += '0';
+    return pad(m[1]) + '-' + pad(m[2]) + 'T' + pad(m[3]) + ':' + pad(m[4]) + ':' + pad(m[5]) + '.' + ms.slice(0, 3);
+  }
+  return s;
+}
+function fmtTimeline(t){
+  const s = String(t || '');
+  const m = s.match(/^(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?/);
+  if (!m) return s;
+  const sec = (m[5] && m[5] !== '00') ? ':' + m[5] : '';
+  return m[1] + '-' + m[2] + ' ' + m[3] + ':' + m[4] + sec;
+}
+function toDisplayTime(norm){
+  const m = String(norm || '').match(/^(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?/);
+  if (!m) return norm || '';
+  return m[1] + '-' + m[2] + ' ' + m[3] + ':' + m[4] + ((m[5] && m[5] !== '00') ? ':' + m[5] : '');
+}
+function nowDisplayTime(){ const d = new Date(); return pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes()); }
+function compareEvents(a, b){
+  const ta = normTimelineTime(a && a.time), tb = normTimelineTime(b && b.time);
+  const ka = ta ? '0' + ta : '1', kb = tb ? '0' + tb : '1';
+  return ka < kb ? -1 : ka > kb ? 1 : 0;
+}
+
+/* ------------------------------ 数据加载 / 保存 ------------------------------ */
+async function loadProjects(){
+  try { const r = await api('projectsList', {}); if (r && r.ok) ST.projects = r.projects || []; } catch (e) {}
+}
+async function loadSettings(){
+  try {
+    const r = await api('settingsGet', {});
+    if (r && r.ok) { ST.settings = r; if (r.lan) ST.lan = r.lan; if (ST.info) ST.info.peerName = r.peerName || ST.info.peerName; }
+  } catch (e) {}
+}
+function saveStateText(){
+  if (ST.saving) return '保存中…';
+  if (ST.dirty) return '未保存修改';
+  return ST.savedAt ? ('已自动保存 ' + fmtHM(ST.savedAt)) : '已保存';
+}
+function updateSaveIndicator(){ const el = $('saveState'); if (el) el.textContent = saveStateText(); }
+function scheduleSave(){
+  if (!ST.curId) return;
+  ST.dirty = true; updateSaveIndicator();
+  clearTimeout(ST.saveTimer);
+  ST.saveTimer = setTimeout(() => { ST.saveTimer = null; saveProject(false); }, 900);
+}
+async function flushSave(){
+  clearTimeout(ST.saveTimer); ST.saveTimer = null;
+  if (!ST.curId || !ST.proj) return;
+  for (let i = 0; i < 40 && ST.saving; i++) await new Promise(r => setTimeout(r, 50));
+  if (ST.dirty) await saveProject(false);
+}
+async function saveProject(force){
+  if (!ST.curId || !ST.proj) return false;
+  if (ST.saving) { ST.dirty = true; return false; }
+  clearTimeout(ST.saveTimer); ST.saveTimer = null;
+  ST.saving = true; ST.dirty = false; updateSaveIndicator();
+  let retry = null;
+  try {
+    const m = ensureMobile(ST.proj);
+    m.updatedAt = Date.now();
+    const res = await api('projectSave', { id: ST.curId, text: JSON.stringify(ST.proj), baseRev: ST.baseRev, force: !!force });
+    if (res && res.conflict) {
+      ST.saving = false;
+      retry = await conflictDialog(res);
+      if (retry === 'reload') {
+        const lr = await api('projectLoad', { id: ST.curId });
+        if (lr && lr.ok) {
+          try { ST.proj = JSON.parse(lr.text); } catch (e) {}
+          ensureMobile(ST.proj);
+          ST.curMeta = lr; ST.baseRev = lr.shared ? (lr.shareRev || 0) : null;
+          ST.dirty = false; ST.savedAt = lr.updatedAt || 0; ST.drawCache = {};
+          toast('已重新加载共享最新版本');
+          render();
+        } else toast('重新加载失败：' + ((lr && lr.error) || '未知错误'), true);
+        return false;
+      }
+    } else if (res && res.ok) {
+      if (res.shareRev != null) {
+        ST.curMeta.shareRev = res.shareRev; ST.curMeta.shared = !!res.shared;
+        if (res.shared) ST.baseRev = res.shareRev;
+      }
+      ST.savedAt = res.modified || Date.now();
+    } else {
+      ST.dirty = true;
+      toast('保存失败：' + ((res && res.error) || '未知错误'), true);
+    }
+  } catch (e) {
+    ST.dirty = true;
+    toast('保存失败：' + errText(e), true);
+  } finally {
+    ST.saving = false; updateSaveIndicator();
+  }
+  if (retry === 'overwrite') return await saveProject(true);
+  if (ST.dirty && !ST.saving) scheduleSave();
+  return true;
+}
+
+/* ------------------------------ 导航 / 渲染 ------------------------------ */
+function bottomNav(active){
+  const items = [['home', '项目', '▦'], ['lan', '局域网', '⇄'], ['settings', '设置', '⚙']];
+  return '<nav class="bottom-nav">' + items.map(([k, label, ico]) =>
+    '<button type="button" class="' + (active === k ? 'active' : '') + '" data-act="nav" data-view="' + k + '"><span class="bn-ico">' + ico + '</span><span>' + label + '</span></button>').join('') + '</nav>';
+}
+function render(){
+  const app = $('app');
+  if (!app) return;
+  if (ST.view === 'project' && ST.proj) {
+    app.innerHTML = projectHtml();
+    if (ST.tab === 'draw') requestDrawing();
+  } else if (ST.view === 'lan') {
+    app.innerHTML = lanHtml();
+  } else if (ST.view === 'settings') {
+    app.innerHTML = settingsHtml();
+  } else {
+    app.innerHTML = homeHtml();
+  }
+}
+
+async function goHome(){
+  await flushSave();
+  ST.view = 'home'; ST.curId = null; ST.curMeta = null; ST.proj = null; ST.tab = 'overview'; ST.dirty = false; ST.saving = false;
+  render(); window.scrollTo(0, 0);
+  await loadProjects(); render();
+  refreshLan(false);
+}
+async function switchTop(view){
+  if (view === 'home') { await goHome(); return; }
+  if (ST.view === 'project') await flushSave();
+  ST.view = view; window.scrollTo(0, 0);
+  render();
+  if (view === 'lan') { await loadProjects(); refreshLan(true); }
+  if (view === 'settings') { await loadSettings(); render(); }
+}
+async function openProject(id){
+  await flushSave();
+  const r = await api('projectLoad', { id });
+  if (!r || !r.ok) { toast('打开失败：' + ((r && r.error) || '未知错误'), true); return; }
+  let p;
+  try { p = JSON.parse(r.text); } catch (e) { toast('打开失败：项目内容无效', true); return; }
+  if (!p || typeof p !== 'object') { toast('打开失败：项目内容无效', true); return; }
+  p.pages = (p.pages && typeof p.pages === 'object') ? p.pages : {};
+  ST.curId = id; ST.curMeta = r; ST.proj = p; ensureMobile(p);
+  ST.baseRev = r.shared ? (r.shareRev || 0) : null;
+  ST.dirty = false; ST.saving = false; ST.savedAt = r.updatedAt || 0;
+  ST.drawCache = {}; ST.drawLoadingFor = null; ST.drawPage = 'plan'; ST.tab = 'overview'; ST.view = 'project';
+  render(); window.scrollTo(0, 0);
+}
+async function switchTab(tab){
+  if (!ST.proj) return;
+  ST.tab = tab; render();
+  if (tab === 'export') refreshLan(false);
+}
+
+/* ------------------------------ 首页 ------------------------------ */
+function homeHtml(){
+  const lanOn = !!(ST.lan && ST.lan.enabled);
+  const projects = ST.projects || [];
+  const cards = projects.map(p => {
+    const m = p.mobile || {};
+    const sub = [m.unit, m.address].filter(Boolean).join(' · ') || '未填写单位 / 地址';
+    const badges = [];
+    if (p.shared) badges.push('<span class="badge red">共享 · 第 ' + esc(p.shareRev || 0) + ' 版</span>');
+    if (p.lanSource && p.lanSource.peerName) badges.push('<span class="badge blue">来自 ' + esc(p.lanSource.peerName) + '</span>');
+    const th = (m.photoThumbs && m.photoThumbs[0]) ? '<div class="pc-thumb"><img src="' + m.photoThumbs[0] + '" alt=""></div>' : '';
+    const ti = p.timelineInfo || {}; const si = p.statsInfo || {};
+    return '<div class="card project-card" data-act="open-project" data-id="' + esc(p.id) + '">' + th +
+      '<div class="pc-main"><div class="pc-name">' + esc(p.projectName || p.name || '未命名项目') + '</div>' +
+      '<div class="pc-sub">' + esc(sub) + '</div>' +
+      (badges.length ? '<div class="pc-badges">' + badges.join('') + '</div>' : '') +
+      '<div class="pc-meta"><span>时间线 ' + esc(ti.events || 0) + '</span><span>照片 ' + esc(m.photoCount || 0) + '</span>' +
+      (p.hasStats ? '<span>损失表 ' + esc(si.households || 0) + ' 户</span>' : '') +
+      '<span>' + esc(fmtShort(p.modified)) + '</span></div></div>' +
+      '<div class="pc-arrow">›</div></div>';
+  }).join('');
+  const empty = '<div class="empty"><div class="empty-ico">🔥</div><div class="empty-title">还没有火灾项目</div><div class="empty-sub">新建一个项目开始记录现场情况，或从电脑端局域网共享导入现有项目。</div></div>';
+  const info = ST.info || {};
+  return '<div class="page home">' +
+    '<header class="hero">' +
+      '<div class="hero-top"><div class="brand"><span class="brand-flame">🔥</span><div><div class="brand-name">特控火调勘查通</div><div class="brand-sub">安卓版 · v' + esc(info.version || '1.0.0') + ' · 离线现场记录与局域网协同</div></div></div>' +
+      '<button type="button" class="hero-pill' + (lanOn ? ' on' : '') + '" data-act="go-lan"><i></i>' + (lanOn ? '局域网已开启' : '局域网未开启') + '</button></div>' +
+      '<div class="hero-note">离线工具 · 项目数据仅保存在本机；局域网共享默认关闭，导出到局域网由您手动触发。</div>' +
+      '<div class="hero-actions">' +
+        '<button type="button" class="hero-btn primary" data-act="new-project"><b>＋</b><span>新建项目</span></button>' +
+        '<button type="button" class="hero-btn" data-act="import-file"><b>⇩</b><span>导入项目</span></button>' +
+        '<button type="button" class="hero-btn" data-act="go-lan"><b>⇄</b><span>局域网空间</span></button>' +
+      '</div>' +
+    '</header>' +
+    '<div class="section-head"><h2>我的项目</h2><span class="muted">' + projects.length + ' 个</span></div>' +
+    '<div class="card-list">' + (projects.length ? cards : empty) + '</div>' +
+    '<div class="home-tip">与电脑端互通：在电脑「特控火调勘查通 → 局域网空间」开启局域网共享后，本机可发现并导入电脑共享项目；本机共享的项目也会出现在电脑的局域网空间中，可直接导入。</div>' +
+    bottomNav('home') + '</div>';
+}
+
+/* ------------------------------ 项目页 ------------------------------ */
+function projectHtml(){
+  const p = ST.proj || {}; const m = ensureMobile(p);
+  const events = getEvents(p); const photos = m.photos || [];
+  const tabs = [['overview', '概况'], ['draw', '图纸'], ['timeline', '时间线' + (events.length ? ' ' + events.length : '')], ['photos', '照片' + (photos.length ? ' ' + photos.length : '')], ['export', '导出']];
+  const tabHtml = '<div class="seg-tabs">' + tabs.map(([k, label]) => '<button type="button" class="' + (ST.tab === k ? 'active' : '') + '" data-act="tab" data-tab="' + k + '">' + label + '</button>').join('') + '</div>';
+  let body = '';
+  if (ST.tab === 'draw') body = drawHtml(p);
+  else if (ST.tab === 'timeline') body = timelineHtml(events);
+  else if (ST.tab === 'photos') body = photosHtml(photos);
+  else if (ST.tab === 'export') body = exportHtml(p, m);
+  else body = overviewHtml(p, m, events);
+  return '<div class="page project">' +
+    '<header class="appbar"><button type="button" class="icon-btn" data-act="back" aria-label="返回">‹</button>' +
+      '<div class="appbar-main"><div class="appbar-title">' + esc(p.projectName || (ST.curMeta && ST.curMeta.name) || '项目') + '</div>' +
+      '<div class="appbar-sub"><span id="saveState">' + esc(saveStateText()) + '</span>' + (ST.curMeta && ST.curMeta.shared ? ' <span class="badge red">共享 · 第 ' + esc(ST.curMeta.shareRev || 0) + ' 版</span>' : '') + '</div></div>' +
+      '<button type="button" class="icon-btn" data-act="project-menu" aria-label="更多">⋯</button></header>' +
+    tabHtml + '<div class="tab-body">' + body + '</div></div>';
+}
+
+function overviewHtml(p, m, events){
+  const chips = [];
+  const plan = (p.pages && p.pages.plan) || {}; const map = (p.pages && p.pages.map) || {};
+  chips.push('<span class="chip">图纸对象 ' + ((plan.objects || []).length) + ' / ' + ((map.objects || []).length) + '</span>');
+  chips.push('<span class="chip">时间线 ' + events.length + ' 条</span>');
+  chips.push('<span class="chip">照片 ' + ((m.photos || []).length) + ' 张</span>');
+  const st = p.stats;
+  if (st && Array.isArray(st.households)) {
+    let b = 0, e = 0;
+    st.households.forEach(h => { b += ((h && h.buildings) || []).length; e += ((h && h.equipment) || []).length; });
+    if (st.households.length || b || e) chips.push('<span class="chip">损失统计 ' + st.households.length + ' 户 / ' + (b + e) + ' 行</span>');
+  }
+  const rc = p.records;
+  if (rc) {
+    const iq = (rc.inquiries || []).length, is = (rc.inspections || []).length;
+    if (iq || is) chips.push('<span class="chip">笔录 ' + iq + ' 询问 / ' + is + ' 勘验</span>');
+  }
+  const src = (p.appMeta && p.appMeta.lanSource) || null;
+  return '<div class="card form-card">' +
+    field('项目名称', '<input class="input" data-field="projectName" data-change="rename" value="' + esc(p.projectName || '') + '" maxlength="60" placeholder="项目名称">') +
+    field('起火单位', '<input class="input" data-field="unit" value="' + esc(m.unit || '') + '" placeholder="如：XX 小区 3 栋 2 单元 501 室">') +
+    field('起火地址', '<input class="input" data-field="address" value="' + esc(m.address || '') + '" placeholder="详细地址">') +
+    field('起火时间', '<input class="input" data-field="fireTime" type="datetime-local" value="' + esc(m.fireTime || '') + '">') +
+    field('勘查人', '<input class="input" data-field="investigator" value="' + esc(m.investigator || '') + '" placeholder="勘查人 / 记录人">') +
+    field('现场备注', '<textarea class="textarea" data-field="notes" rows="5" placeholder="现场情况、初步判断、待办事项…">' + esc(m.notes || '') + '</textarea>') +
+    '</div>' +
+    '<div class="card"><div class="card-title">项目内容概览</div><div class="chips">' + chips.join('') + '</div>' +
+    '<p class="hint">平面图 / 方位图绘制、损失统计表、询问与勘验笔录的编辑请在电脑端完成；本机可预览图纸、编辑时间线与现场照片，修改会随项目回传到电脑端。</p></div>' +
+    (src ? '<div class="card lan-source-card"><div class="card-title">局域网来源</div><div class="kv"><span>来源设备</span><b>' + esc(src.peerName || '') + '</b></div><div class="kv"><span>共享项目</span><b>' + esc(src.shareName || '') + '</b></div><div class="kv"><span>基准版本</span><b>第 ' + esc(src.rev || 0) + ' 版</b></div></div>' : '') +
+    '<div class="danger-zone"><button type="button" class="btn danger-ghost" data-act="delete-project">删除该项目</button></div>';
+}
+
+/* ------------------------------ 图纸预览 ------------------------------ */
+function drawHtml(p){
+  const page = ST.drawPage || 'plan';
+  return '<div class="seg"><button type="button" class="' + (page === 'plan' ? 'active' : '') + '" data-act="draw-page" data-page="plan">平面图</button><button type="button" class="' + (page === 'map' ? 'active' : '') + '" data-act="draw-page" data-page="map">方位图</button></div>' +
+    '<div class="card draw-card"><div id="drawBox" class="draw-box">' + drawBoxHtml(page) + '</div></div>' +
+    '<div class="btn-row"><button type="button" class="btn" data-act="draw-full">全屏查看</button><button type="button" class="btn primary" data-act="export-draw-png">导出图纸 PNG</button></div>' +
+    '<p class="hint">图纸由电脑端渲染引擎在手机上预览（只读），本机不提供绘图编辑；可导出 PNG 到手机，或在「导出」页生成局域网下载链接。</p>';
+}
+function drawBoxHtml(page){
+  const cache = ST.drawCache && ST.drawCache[page];
+  if (cache && cache.dataUrl) return '<img src="' + cache.dataUrl + '" alt="' + (page === 'map' ? '方位图' : '平面图') + '" data-act="draw-full">';
+  return '<div class="draw-loading"><span class="spinner"></span>正在渲染图纸…</div>';
+}
+function updateDrawBox(){
+  const page = ST.drawPage || 'plan';
+  const el = $('drawBox');
+  if (el && ST.view === 'project' && ST.tab === 'draw') el.innerHTML = drawBoxHtml(page);
+}
+async function requestDrawing(){
+  if (ST.view !== 'project' || ST.tab !== 'draw' || !ST.proj) return;
+  const page = ST.drawPage || 'plan';
+  if (ST.drawCache[page] && ST.drawCache[page].dataUrl) { updateDrawBox(); return; }
+  if (ST.drawLoadingFor === page) return;
+  ST.drawLoadingFor = page;
+  const el = $('drawBox'); if (el) el.innerHTML = '<div class="draw-loading"><span class="spinner"></span>正在渲染图纸…</div>';
+  const res = await renderWithViewer(page, 120);
+  if (ST.drawLoadingFor === page) ST.drawLoadingFor = null;
+  if (res && res.ok && res.dataUrl) {
+    ST.drawCache[page] = { dataUrl: res.dataUrl, width: res.width, height: res.height };
+    if (ST.view === 'project' && ST.tab === 'draw' && (ST.drawPage || 'plan') === page) updateDrawBox();
+  } else {
+    const el2 = $('drawBox');
+    if (el2 && ST.view === 'project' && ST.tab === 'draw' && (ST.drawPage || 'plan') === page) {
+      el2.innerHTML = '<div class="draw-error">图纸渲染失败：' + esc((res && res.error) || '未知错误') + '<br><button type="button" class="btn small" data-act="draw-retry" style="margin-top:8px">重试</button></div>';
+    }
+  }
+}
+async function ensureDrawCache(page){
+  if (ST.drawCache[page] && ST.drawCache[page].dataUrl) return ST.drawCache[page];
+  const res = await renderWithViewer(page, 120);
+  if (res && res.ok && res.dataUrl) { ST.drawCache[page] = { dataUrl: res.dataUrl, width: res.width, height: res.height }; return ST.drawCache[page]; }
+  return null;
+}
+function renderWithViewer(page, dpi){
+  return new Promise(resolve => {
+    const fr = $('viewerFrame');
+    if (!fr || !fr.contentWindow) { resolve({ ok: false, error: '渲染器未就绪' }); return; }
+    const id = 'v' + (++ST.viewerSeq);
+    let done = false;
+    const finish = res => { if (done) return; done = true; delete ST.viewerPending[id]; resolve(res); };
+    ST.viewerPending[id] = finish;
+    const payload = { paper: (ST.proj && ST.proj.paper) || 'A3', pages: ST.proj.pages, customSymbols: ST.proj.customSymbols || [] };
+    const msg = { tk: 'render', id, project: payload, page, dpi: dpi || 120 };
+    const send = () => { try { if (!done && fr.contentWindow) fr.contentWindow.postMessage(msg, '*'); } catch (e) {} };
+    send(); setTimeout(send, 300); setTimeout(send, 900); setTimeout(send, 1800);
+    setTimeout(() => finish({ ok: false, error: '图纸渲染超时' }), 15000);
+  });
+}
+window.addEventListener('message', ev => {
+  const d = ev.data || {};
+  if (!d || !d.id) return;
+  if (d.tk === 'rendered' || d.tk === 'renderError') {
+    const fn = ST.viewerPending[d.id];
+    if (fn) fn({ ok: !!d.ok, dataUrl: d.dataUrl, width: d.width, height: d.height, error: d.error });
+  }
+});
+function openDrawFull(){
+  const page = ST.drawPage || 'plan'; const cache = ST.drawCache[page];
+  if (!cache) { toast('图纸尚未渲染完成', true); return; }
+  ST.zoom = 1; modalResolve = null;
+  openModal('<div class="full-head"><span>' + (page === 'map' ? '火灾现场方位图' : '火灾现场平面图') + '</span><div>' +
+      '<button type="button" class="btn small" data-act="zoom-out">－</button>' +
+      '<button type="button" class="btn small" data-act="zoom-reset">100%</button>' +
+      '<button type="button" class="btn small" data-act="zoom-in">＋</button>' +
+      '<button type="button" class="btn small" data-act="modal-close">关闭</button></div></div>' +
+    '<div class="full-body"><div class="full-scroll"><img id="zoomImg" src="' + cache.dataUrl + '" style="width:100%" alt=""></div></div>', { focus: false, cls: 'full-modal' });
+}
+function zoomDraw(delta){
+  ST.zoom = Math.max(0.5, Math.min(4, Math.round(((ST.zoom || 1) + delta) * 10) / 10));
+  const img = $('zoomImg'); if (img) img.style.width = Math.round(ST.zoom * 100) + '%';
+  const btn = document.querySelector('[data-act="zoom-reset"]'); if (btn) btn.textContent = Math.round(ST.zoom * 100) + '%';
+}
+
+/* ------------------------------ 时间线 ------------------------------ */
+function timelineHtml(events){
+  const list = events.length ? events.map(ev => {
+    const id = esc(ev.id || '');
+    return '<div class="tl-item" data-act="edit-event" data-id="' + id + '">' +
+      '<div class="tl-time">' + esc(fmtTimeline(ev.time) || '时间未填') + '</div>' +
+      '<div class="tl-main"><div class="tl-content">' + esc(ev.content || '（未填内容）') + '</div>' +
+      (ev.source ? '<div class="tl-source">' + esc(ev.source) + '</div>' : '') + '</div>' +
+      '<div class="tl-acts"><button type="button" class="mini-btn" data-act="edit-event" data-id="' + id + '">改</button><button type="button" class="mini-btn danger" data-act="del-event" data-id="' + id + '">删</button></div></div>';
+  }).join('') : '<div class="empty small"><div class="empty-ico">🕒</div><div class="empty-title">还没有时间线记录</div><div class="empty-sub">记录接警、起火、发现、扑救等关键时间点，自动按时间排序，电脑端可直接汇总导出。</div></div>';
+  return '<div class="list-head"><span class="muted">共 ' + events.length + ' 条 · 按时间自动排序</span><button type="button" class="btn primary small" data-act="add-event">＋ 添加事件</button></div>' +
+    '<div class="timeline-list">' + list + '</div>';
+}
+function openEventModal(id){
+  const evs = getEvents(ST.proj);
+  const ev = id ? evs.find(x => x.id === id) : null;
+  const defTime = ev ? toDisplayTime(ev.time) : nowDisplayTime();
+  const defSource = ev ? (ev.source || '') : '现场勘验';
+  const srcOpts = SOURCES.map(s => '<option value="' + esc(s) + '"' + (s === defSource ? ' selected' : '') + '>' + esc(s) + '</option>').join('') + '<option value="__custom">其他（手动填写）</option>';
+  modalResolve = null;
+  openModal(modalHead(ev ? '编辑时间线事件' : '添加时间线事件') +
+    '<div class="modal-body">' +
+      field('时间（月-日 时:分，可含秒）', '<div class="row-inline"><input id="evTime" class="input" value="' + esc(defTime) + '" placeholder="12-20 09:12"><button type="button" class="btn small" data-act="ev-now">现在</button></div>') +
+      field('数据来源', '<select id="evSource" class="input">' + srcOpts + '</select><input id="evSourceCustom" class="input" style="margin-top:6px;display:none" placeholder="自定义来源">') +
+      field('内容 *', '<textarea id="evContent" class="textarea" rows="4" placeholder="发生了什么…">' + esc(ev ? (ev.content || '') : '') + '</textarea>') +
+      '<p class="hint">时间自动补全为「MM-DD HH:mm:ss.SSS」并按时间先后排序；年份不记录，与电脑端时间线格式一致。</p>' +
+    '</div>' + modalFoot('<button type="button" class="btn" data-act="modal-close">取消</button><button type="button" class="btn primary" data-act="ev-save" data-id="' + esc(id || '') + '">保存</button>'));
+  const sel = $('evSource'), cust = $('evSourceCustom');
+  if (defSource && SOURCES.indexOf(defSource) < 0) { sel.value = '__custom'; cust.style.display = ''; cust.value = defSource; }
+  sel.addEventListener('change', () => { cust.style.display = sel.value === '__custom' ? '' : 'none'; if (sel.value === '__custom') setTimeout(() => { try { cust.focus(); } catch (e) {} }, 30); });
+}
+async function saveEventFromModal(id){
+  const tRaw = ($('evTime') && $('evTime').value || '').trim();
+  const sel = $('evSource'); let source = sel ? sel.value : '';
+  if (source === '__custom') source = ($('evSourceCustom') && $('evSourceCustom').value || '').trim();
+  const content = ($('evContent') && $('evContent').value || '').trim();
+  if (!content) { toast('请填写事件内容', true); return; }
+  const time = normTimelineTime(tRaw);
+  const evs = getEvents(ST.proj);
+  if (id) {
+    const ev = evs.find(x => x.id === id);
+    if (ev) { ev.time = time; ev.source = source; ev.content = content; }
+  } else {
+    evs.push({ id: newLocalId('ev'), time, content, source });
+  }
+  evs.sort(compareEvents);
+  ST.proj.timeline = ST.proj.timeline || { version: 1, events: [] };
+  ST.proj.timeline.events = evs;
+  closeModal(null);
+  render();
+  await flushSave();
+}
+async function deleteEventFlow(id){
+  const evs = getEvents(ST.proj); const ev = evs.find(x => x.id === id); if (!ev) return;
+  const ok = await confirmBox('删除时间线事件', '确定删除这条事件吗？\n\n' + String(ev.content || '').slice(0, 80), '删除', '取消');
+  if (!ok) return;
+  ST.proj.timeline.events = evs.filter(x => x.id !== id);
+  render(); await flushSave(); toast('已删除事件');
+}
+
+/* ------------------------------ 现场照片 ------------------------------ */
+function photosHtml(photos){
+  const grid = photos.length ? '<div class="photo-grid">' + photos.map(ph =>
+    '<div class="photo-cell" data-act="view-photo" data-id="' + esc(ph.id) + '"><img src="' + (ph.thumb || ph.dataUrl || '') + '" alt="">' +
+    '<span class="photo-count">' + esc(fmtBytes(ph.size || 0)) + '</span>' + (ph.caption ? '<span class="photo-cap">' + esc(ph.caption) + '</span>' : '') + '</div>').join('') + '</div>'
+    : '<div class="empty small"><div class="empty-ico">📷</div><div class="empty-title">还没有现场照片</div><div class="empty-sub">拍摄或从相册选择照片，自动压缩后保存到项目，可随项目回传电脑端。</div></div>';
+  return '<div class="photo-actions"><button type="button" class="btn primary" data-act="add-photo" data-source="camera">📷 拍照</button><button type="button" class="btn" data-act="add-photo" data-source="gallery">🖼 从相册选择</button></div>' +
+    grid + '<p class="hint">照片压缩为 JPEG（最长边 1600 像素）存入项目，随 .fsp 项目文件与局域网共享传递；电脑端保留数据，安卓端可查看并导出记录报告。</p>';
+}
+async function addPhotoFlow(source){
+  try {
+    const r = await api('pickPhoto', { source: source || 'gallery' });
+    if (!r || r.cancelled) return;
+    if (!r.ok) { toast('添加照片失败：' + ((r && r.error) || '未知错误'), true); return; }
+    const m = ensureMobile(ST.proj); m.photos = m.photos || [];
+    (r.photos || []).forEach(ph => m.photos.push(ph));
+    render(); await flushSave();
+    if (r.photos && r.photos.length) toast('已添加 ' + r.photos.length + ' 张照片');
+    if (JSON.stringify(ST.proj).length > 42 * 1024 * 1024) toast('项目体积较大，局域网传输可能变慢，建议控制照片数量', true);
+  } catch (e) { toast('添加照片失败：' + errText(e), true); }
+}
+function openPhotoModal(id){
+  const photos = ensureMobile(ST.proj).photos || []; const ph = photos.find(x => x.id === id); if (!ph) return;
+  ST.photoModalId = id; modalResolve = null;
+  openModal(modalHead('现场照片') + '<div class="modal-body"><div class="photo-full"><img src="' + ph.dataUrl + '" alt=""></div>' +
+    field('照片说明', '<input id="phCaption" class="input" value="' + esc(ph.caption || '') + '" placeholder="拍摄位置 / 内容说明">') +
+    '<p class="hint">' + esc(fmtDateTime(ph.addedAt)) + ' · ' + esc(ph.width || '') + '×' + esc(ph.height || '') + ' · ' + esc(fmtBytes(ph.size || 0)) + '</p></div>' +
+    '<div class="modal-foot"><button type="button" class="btn danger-ghost" data-act="photo-delete">删除</button><button type="button" class="btn" data-act="modal-close">关闭</button><button type="button" class="btn primary" data-act="photo-save">保存说明</button></div>', { focus: false });
+}
+function savePhotoCaption(){
+  const id = ST.photoModalId; const photos = ensureMobile(ST.proj).photos || []; const ph = photos.find(x => x.id === id);
+  if (ph) ph.caption = ($('phCaption') && $('phCaption').value || '').trim();
+  closeModal(null); render(); flushSave(); toast('照片说明已保存');
+}
+async function deletePhotoFlow(){
+  const id = ST.photoModalId; closeModal(null);
+  const ok = await confirmBox('删除照片', '确定删除这张照片吗？此操作不可撤销。', '删除', '取消');
+  if (!ok) return;
+  const m = ensureMobile(ST.proj); m.photos = (m.photos || []).filter(x => x.id !== id);
+  render(); await flushSave(); toast('已删除照片');
+}
+
+/* ------------------------------ 导出 / 报告 ------------------------------ */
+function buildReportHtml(){
+  const p = ST.proj || {}; const m = ensureMobile(p);
+  const evs = getEvents(p); const photos = m.photos || [];
+  const rows = evs.map((ev, i) => '<tr><td>' + (i + 1) + '</td><td>' + esc(fmtTimeline(ev.time)) + '</td><td>' + esc(ev.content || '').replace(/\n/g, '<br>') + '</td><td>' + esc(ev.source || '') + '</td></tr>').join('');
+  const photoHtml = photos.map(ph => '<figure><img src="' + ph.dataUrl + '" alt=""><figcaption>' + esc(ph.caption || ph.name || '') + '</figcaption></figure>').join('');
+  const st = p.stats; let statsLine = '';
+  if (st && Array.isArray(st.households)) {
+    let b = 0, e = 0; st.households.forEach(h => { b += ((h && h.buildings) || []).length; e += ((h && h.equipment) || []).length; });
+    if (st.households.length || b || e) statsLine = '<h2>五、关联统计</h2><p>损失统计表：' + st.households.length + ' 户，建构筑物 ' + b + ' 行，设备及其他财产 ' + e + ' 行（详细金额请在电脑端查看或导出）。</p>';
+  }
+  return '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>' + esc(p.projectName || '现场记录报告') + '</title><style>body{font-family:"Microsoft YaHei","PingFang SC",sans-serif;color:#1c2430;line-height:1.6;max-width:900px;margin:0 auto;padding:28px}h1{color:#b32424;font-size:24px;margin:0 0 4px}h2{font-size:17px;border-left:4px solid #c62f2f;padding-left:8px;margin:26px 0 10px}.sub{color:#6b7480;font-size:13px}table{width:100%;border-collapse:collapse;font-size:13px}th,td{border:1px solid #d7dce3;padding:6px 8px;vertical-align:top;text-align:left}th{background:#f3f4f6}.info td:nth-child(1),.info td:nth-child(3){width:100px;background:#f8f9fb;font-weight:600}.photos{display:grid;grid-template-columns:repeat(2,1fr);gap:14px}figure{margin:0;border:1px solid #e2e6ec;border-radius:6px;padding:8px;page-break-inside:avoid}figure img{width:100%;display:block}figcaption{font-size:12px;color:#555;margin-top:6px}.note{white-space:pre-wrap;border:1px solid #e2e6ec;border-radius:6px;padding:10px;background:#fafbfc}.foot{margin-top:32px;color:#8a93a0;font-size:12px;text-align:center}@media print{body{padding:0}}</style></head><body>' +
+    '<h1>' + esc(p.projectName || '火灾现场记录报告') + '</h1><div class="sub">现场记录报告 · 生成时间 ' + esc(fmtDateTime(Date.now())) + '</div>' +
+    '<h2>一、基本信息</h2><table class="info"><tr><td>项目名称</td><td>' + esc(p.projectName || '') + '</td><td>起火时间</td><td>' + esc(m.fireTime || '') + '</td></tr>' +
+    '<tr><td>起火单位</td><td>' + esc(m.unit || '') + '</td><td>勘查人</td><td>' + esc(m.investigator || '') + '</td></tr>' +
+    '<tr><td>起火地址</td><td colspan="3">' + esc(m.address || '') + '</td></tr></table>' +
+    '<h2>二、火灾时间线（' + evs.length + ' 条）</h2>' + (evs.length ? '<table><thead><tr><th style="width:36px">序号</th><th style="width:110px">时间</th><th>内容</th><th style="width:100px">数据来源</th></tr></thead><tbody>' + rows + '</tbody></table>' : '<p class="sub">暂无时间线记录。</p>') +
+    '<h2>三、现场照片（' + photos.length + ' 张）</h2>' + (photos.length ? '<div class="photos">' + photoHtml + '</div>' : '<p class="sub">暂无现场照片。</p>') +
+    '<h2>四、现场备注</h2>' + (m.notes ? '<div class="note">' + esc(m.notes) + '</div>' : '<p class="sub">无。</p>') +
+    statsLine +
+    '<div class="foot">由「特控火调勘查通 · 安卓版 v' + esc((ST.info && ST.info.version) || '1.0.0') + '」生成 · ' + esc(APP_COPYRIGHT) + '</div></body></html>';
+}
+
+function exportHtml(p, m){
+  const src = (p.appMeta && p.appMeta.lanSource) || null;
+  const lanOn = !!(ST.lan && ST.lan.enabled);
+  const shared = !!(ST.curMeta && ST.curMeta.shared);
+  const pageName = (ST.drawPage === 'map') ? '方位图' : '平面图';
+  return '<div class="card"><div class="card-title">保存到手机</div>' +
+    '<div class="btn-col">' +
+      '<button type="button" class="btn block" data-act="save-phone" data-kind="fsp">导出项目文件 .fsp</button>' +
+      '<button type="button" class="btn block" data-act="save-phone" data-kind="html">导出记录报告 .html</button>' +
+      '<button type="button" class="btn block" data-act="save-phone" data-kind="png">导出' + pageName + ' PNG</button>' +
+    '</div><p class="hint">导出时由系统选择保存位置（如“下载”目录）。.fsp 可在电脑端「设置 → 导入项目文件」中打开。</p></div>' +
+    '<div class="card"><div class="card-title">导出给局域网</div>' +
+      '<div class="switch-row"><div><b>共享此项目到局域网</b><div class="muted small">开启后，电脑端「局域网空间」会自动发现本项目，可直接点击「导入到本机」，无需手动下载。</div></div>' +
+      '<label class="switch"><input type="checkbox" id="projShareToggle" ' + (shared ? 'checked' : '') + '><span></span></label></div>' +
+      '<div class="divider"></div>' +
+      '<div class="muted small" style="margin-bottom:8px">生成局域网下载链接（需开启本机局域网服务）：同一 Wi‑Fi 下的电脑浏览器打开即可下载。</div>' +
+      '<div class="btn-col">' +
+        '<button type="button" class="btn block blue" data-act="lan-export" data-kind="fsp">生成项目文件下载链接（.fsp）</button>' +
+        '<button type="button" class="btn block blue" data-act="lan-export" data-kind="html">生成记录报告下载链接（.html）</button>' +
+        '<button type="button" class="btn block blue" data-act="lan-export" data-kind="png">生成' + pageName + ' PNG 下载链接</button>' +
+      '</div>' +
+      '<div class="lan-state-line' + (lanOn ? ' on' : '') + '">' + (lanOn ? ('局域网服务已开启 · ' + esc(((ST.lan.localIps || []).join(' / ')) || '无 IP') + ' · 端口 ' + esc(ST.lan.port || '')) : '局域网服务未开启；点击上方按钮时会提示开启') + '</div></div>' +
+    (src ? '<div class="card"><div class="card-title">共享副本</div><div class="kv"><span>来源</span><b>' + esc(src.peerName || '') + '</b></div><div class="kv"><span>共享版本</span><b>第 ' + esc(src.rev || 0) + ' 版' + (src.lastUploadAt ? ' · 已上传 ' + esc(fmtShort(src.lastUploadAt)) : '') + '</b></div>' +
+      '<div class="btn-row" style="margin:10px 0 0"><button type="button" class="btn primary" data-act="push-copy">上传更新到共享项目</button><button type="button" class="btn" data-act="copy-log">改动记录</button></div></div>' : '') +
+    '<p class="hint">「导出给局域网」通过手机上的临时 HTTP 服务（默认 48765）或共享协议完成，仅在您手动开启局域网服务时有效；不连接互联网、不上传云端。</p>';
+}
+
+async function ensureLanOn(){
+  if (ST.lan && ST.lan.enabled) return true;
+  const ok = await confirmBox('开启局域网服务', '生成局域网下载链接需要开启本机局域网服务（HTTP 48765 / UDP 48766）。\n\n开启后，同一 Wi‑Fi 下的电脑可以发现本机共享的项目并导入，也可以打开下载链接。离开时可在「局域网」页关闭。', '开启并继续', '取消');
+  if (!ok) return false;
+  const r = await api('lanSetEnabled', { enabled: true });
+  ST.lan = r;
+  if (!r || !r.enabled) { toast('开启失败：' + ((r && r.error) || '未知错误'), true); return false; }
+  ST.lastLanSig = lanSig(r);
+  return true;
+}
+async function saveToPhone(kind){
+  const base = safeFilename((ST.proj && ST.proj.projectName) || '项目');
+  try {
+    let r;
+    if (kind === 'fsp') {
+      r = await api('saveFile', { filename: base + '.fsp', mime: 'application/json', text: JSON.stringify(ST.proj) });
+    } else if (kind === 'html') {
+      r = await api('saveFile', { filename: base + '_现场记录报告.html', mime: 'text/html', text: buildReportHtml() });
+    } else if (kind === 'png') {
+      const page = ST.drawPage || 'plan';
+      const cache = await ensureDrawCache(page);
+      if (!cache) { toast('图纸渲染失败，无法导出 PNG', true); return; }
+      r = await api('saveFile', { filename: base + '_' + (page === 'map' ? '方位图' : '平面图') + '.png', mime: 'image/png', base64: cache.dataUrl.split(',')[1] });
+      if (ST.tab === 'draw') updateDrawBox();
+    } else return;
+    if (!r || r.cancelled) return;
+    if (r.ok) toast('已保存：' + (kind === 'png' ? 'PNG 图纸' : (kind === 'fsp' ? '项目文件 .fsp' : '记录报告 .html')));
+    else toast('保存失败：' + ((r && r.error) || '未知错误'), true);
+  } catch (e) { toast('保存失败：' + errText(e), true); }
+}
+function openExportModal(r){
+  modalResolve = null;
+  const urls = (r.urls || []).map(u => '<div class="url-row"><div class="url-ip">' + esc(u.ip) + '</div><div class="url-text">' + esc(u.url) + '</div><button type="button" class="btn small" data-act="copy-text" data-text="' + esc(u.url) + '">复制链接</button></div>').join('');
+  openModal(modalHead('局域网下载链接') +
+    '<div class="modal-body"><p class="modal-msg">文件：<b>' + esc(r.filename) + '</b></p>' +
+    '<p class="hint">在同一 Wi‑Fi 下，用电脑浏览器打开下列链接即可下载；也可以直接打开 <b>http://电脑同网段的手机IP:' + esc(r.port || '') + '/</b> 查看全部共享项目与导出文件。</p>' +
+    '<div class="url-list">' + (urls || '<div class="muted">未获取到本机局域网 IP，请确认手机已连接 Wi‑Fi。</div>') + '</div>' +
+    '<p class="hint">电脑端「特控火调勘查通」也可在「局域网」页直接导入本机共享的项目。</p></div>' +
+    '<div class="modal-foot"><button type="button" class="btn primary" data-act="modal-close">完成</button></div>', { focus: false });
+}
+async function exportToLan(kind){
+  if (!(await ensureLanOn())) return;
+  try {
+    const base = safeFilename((ST.proj && ST.proj.projectName) || '项目');
+    let data;
+    if (kind === 'fsp') data = { filename: base + '.fsp', mime: 'application/json', text: JSON.stringify(ST.proj) };
+    else if (kind === 'html') data = { filename: base + '_现场记录报告.html', mime: 'text/html', text: buildReportHtml() };
+    else if (kind === 'png') {
+      const page = ST.drawPage || 'plan';
+      const cache = await ensureDrawCache(page);
+      if (!cache) { toast('图纸渲染失败，无法生成 PNG 下载链接', true); return; }
+      data = { filename: base + '_' + (page === 'map' ? '方位图' : '平面图') + '.png', mime: 'image/png', base64: cache.dataUrl.split(',')[1] };
+    } else return;
+    const r = await api('lanExport', data);
+    if (!r || !r.ok) { toast('生成下载链接失败：' + ((r && r.error) || '未知错误'), true); return; }
+    openExportModal(r);
+  } catch (e) { toast('生成下载链接失败：' + errText(e), true); }
+}
+
+/* ------------------------------ 局域网 ------------------------------ */
+function lanSig(st){
+  if (!st) return '';
+  return JSON.stringify({
+    e: !!st.enabled, p: st.port, u: st.udpPort, pn: st.peerName, err: st.error || '',
+    ips: st.localIps || [], s: st.shares || [],
+    peers: (st.peers || []).map(p => ({ id: p.peerId, n: p.peerName, ip: p.ip, port: p.port, v: p.version, m: !!p.manual, s: p.shares || [] }))
+  });
+}
+function updateHomePill(){
+  const b = document.querySelector('.hero-pill');
+  if (!b) return;
+  const on = !!(ST.lan && ST.lan.enabled);
+  b.className = 'hero-pill' + (on ? ' on' : '');
+  b.innerHTML = '<i></i>' + (on ? '局域网已开启' : '局域网未开启');
+}
+function updateExportLanLine(){
+  const el = document.querySelector('.lan-state-line');
+  if (!el) return;
+  const on = !!(ST.lan && ST.lan.enabled);
+  el.className = 'lan-state-line' + (on ? ' on' : '');
+  el.textContent = on ? ('局域网服务已开启 · ' + (((ST.lan.localIps || []).join(' / ')) || '无 IP') + ' · 端口 ' + (ST.lan.port || '')) : '局域网服务未开启；点击上方按钮时会提示开启';
+}
+async function refreshLan(force){
+  try {
+    const st = await api('lanStatus', {});
+    if (!st || (st.ok === false && st.enabled === undefined)) return;
+    const sig = lanSig(st);
+    const changed = sig !== ST.lastLanSig;
+    const enabledChanged = !ST.lan || (!!ST.lan.enabled) !== (!!st.enabled);
+    ST.lan = st;
+    if (changed) ST.lastLanSig = sig;
+    if (changed && ST.view === 'lan' && !ST.modal) render();
+    if (enabledChanged) updateHomePill();
+    if (ST.view === 'project' && ST.tab === 'export') updateExportLanLine();
+  } catch (e) {}
+}
+function lanHtml(){
+  const st = ST.lan || {};
+  const enabled = !!st.enabled;
+  const projects = ST.projects || [];
+  const shared = projects.filter(p => p.shared);
+  const copies = projects.filter(p => p.lanSource && p.lanSource.peerId && p.lanSource.shareId);
+  const peers = Array.isArray(st.peers) ? st.peers : [];
+  const ips = Array.isArray(st.localIps) ? st.localIps : [];
+  const sharedRows = shared.length ? shared.map(p => {
+    const nm = p.projectName || p.name || '未命名项目'; const id = p.id;
+    return '<div class="lan-row"><div class="lan-row-main"><b>' + esc(nm) + '</b><span><span class="lan-tag on">已共享 · 第 ' + esc(p.shareRev || 0) + ' 版</span><span class="lan-row-sub">修改 ' + esc(fmtShort(p.modified)) + '</span></span></div>' +
+      '<div class="lan-row-acts"><button type="button" class="btn small" data-act="lan-llog" data-id="' + esc(id) + '" data-name="' + esc(nm) + '">记录</button>' +
+      '<button type="button" class="btn small" data-act="lan-unshare" data-id="' + esc(id) + '">取消共享</button></div></div>';
+  }).join('') : '<div class="lan-peer-none">本机暂无共享项目。打开项目 →「导出」页 → 开启「共享此项目到局域网」。</div>';
+  const peerCards = peers.length ? peers.map(p => {
+    const pid = p.peerId || ''; const pname = p.peerName || p.ip || '设备';
+    const shares = Array.isArray(p.shares) ? p.shares : [];
+    let rows = '';
+    if (!shares.length) rows = '<div class="lan-peer-none">该设备暂未共享项目</div>';
+    else shares.forEach(s => {
+      const sid = s.id || ''; const sname = s.projectName || s.name || '共享项目';
+      rows += '<div class="lan-row"><div class="lan-row-main"><b>' + esc(sname) + '</b><span>第 ' + esc(s.rev || 0) + ' 版 · ' + esc(fmtShort(s.shareUpdatedAt || s.updatedAt)) + (s.shareUpdatedBy ? ' · ' + esc(s.shareUpdatedBy) : '') + '</span></div>' +
+        '<div class="lan-row-acts"><button type="button" class="btn small primary" data-act="lan-import" data-peer="' + esc(pid) + '" data-share="' + esc(sid) + '" data-name="' + esc(sname) + '">导入到本机</button>' +
+        '<button type="button" class="btn small" data-act="lan-rlog" data-peer="' + esc(pid) + '" data-share="' + esc(sid) + '" data-name="' + esc(sname) + '">记录</button></div></div>';
+    });
+    return '<div class="card lan-peer"><div class="lan-peer-head"><b>' + esc(pname) + '</b>' + (p.manual ? '<span class="badge gray">手动</span>' : '') +
+      '<span class="lan-peer-addr">' + esc(p.ip || '') + ':' + esc(p.port || '') + (p.version ? ' · v' + esc(p.version) : '') + '</span></div>' + rows + '</div>';
+  }).join('') : '';
+  const copiesRows = copies.length ? copies.map(p => {
+    const src = p.lanSource || {}; const nm = p.projectName || p.name || '副本'; const id = p.id;
+    return '<div class="lan-row"><div class="lan-row-main"><b>' + esc(nm) + '</b><span><span class="lan-tag src">来源：' + esc(src.peerName || '局域网') + '</span><span class="lan-row-sub">基于共享第 ' + esc(src.rev || 0) + ' 版' + (src.lastUploadAt ? ' · 已上传 ' + esc(fmtShort(src.lastUploadAt)) : '') + '</span></span></div>' +
+      '<div class="lan-row-acts"><button type="button" class="btn small" data-act="lan-open" data-id="' + esc(id) + '">打开</button>' +
+      '<button type="button" class="btn small blue" data-act="lan-push" data-id="' + esc(id) + '">上传更新</button></div></div>';
+  }).join('') : '<div class="lan-peer-none">还没有从局域网导入的共享副本。发现设备后点击「导入到本机」即可生成。</div>';
+  return '<div class="page lan">' +
+    '<header class="appbar"><div class="appbar-main"><div class="appbar-title">局域网空间</div><div class="appbar-sub">与电脑端「特控火调勘查通」同一局域网互通 · 默认关闭</div></div></header>' +
+    '<div class="tab-body">' +
+    '<div class="card lan-status-card"><div class="switch-row"><div><b>开启局域网共享</b><div class="muted small">HTTP ' + esc(st.port || 48765) + ' · UDP 发现 ' + esc(st.udpPort || 48766) + '</div></div>' +
+      '<label class="switch"><input type="checkbox" id="lanToggle"' + (enabled ? ' checked' : '') + '><span></span></label></div>' +
+      '<div class="lan-status-line' + (enabled ? ' on' : '') + '">' + (enabled ? ('已开启 · 本机 IP：' + (esc(ips.join(' / ')) || '—') + ' · 设备名称：' + esc(st.peerName || '')) : '未开启（开启后电脑端可在「局域网空间」发现本机共享的项目；也可导入电脑共享的项目）') + (st.error ? '<br><span class="err">提示：' + esc(st.error) + '</span>' : '') + '</div>' +
+      '<div class="lan-tools"><button type="button" class="btn small" data-act="lan-refresh">刷新</button><button type="button" class="btn small" data-act="lan-name">修改设备名称</button><button type="button" class="btn small" data-act="lan-manual">手动添加设备</button></div></div>' +
+    '<div class="lan-section-title"><b>局域网设备</b><span>' + peers.length + ' 个设备</span></div>' +
+    (peerCards || '<div class="lan-empty">正在搜索局域网设备…<br>1. 确保手机与电脑连接同一 Wi‑Fi；2. 电脑端已开启「局域网共享」并共享了项目；3. 通常 2～5 秒内出现。<br>若路由器禁止 UDP 广播，可点击「手动添加设备」输入电脑 IP（默认端口 48765）。</div>') +
+    '<div class="lan-section-title"><b>本机共享项目</b><span>' + shared.length + ' 个</span></div>' +
+    '<div class="card">' + sharedRows + '</div>' +
+    '<div class="lan-section-title"><b>我导入的共享副本</b><span>' + copies.length + ' 个</span></div>' +
+    '<div class="card">' + copiesRows + '</div>' +
+    '</div>' + bottomNav('lan') + '</div>';
+}
+function findPeer(pid){ return ((ST.lan && ST.lan.peers) || []).find(p => String(p.peerId) === String(pid)); }
+function findShare(peer, sid){ return ((peer && peer.shares) || []).find(s => String(s.id) === String(sid)); }
+async function setLanEnabled(enabled){
+  const r = await api('lanSetEnabled', { enabled: !!enabled });
+  ST.lan = r; ST.lastLanSig = lanSig(r);
+  if (r && r.enabled) toast('已开启局域网共享（HTTP ' + r.port + ' / UDP ' + r.udpPort + '）');
+  else if (enabled) toast('开启失败：' + ((r && r.error) || '未知错误'), true);
+  else toast('已关闭局域网共享');
+  if (ST.view === 'lan') render(); else if (ST.view === 'home') updateHomePill(); else if (ST.view === 'project' && ST.tab === 'export') render();
+  refreshLan(false);
+  if (ST.view === 'lan' || ST.view === 'home') { await loadProjects(); if (ST.view === 'lan' || ST.view === 'home') render(); }
+}
+async function toggleShare(id, shared){
+  if (ST.curId === id) await flushSave();
+  const r = await api('shareToggle', { id: id, shared: !!shared });
+  if (r && r.ok) {
+    if (ST.curId === id && ST.curMeta) {
+      ST.curMeta.shared = !!r.shared; ST.curMeta.shareRev = r.shareRev || 0;
+      if (r.shared) ST.baseRev = r.shareRev || 0;
+    }
+    const lanOn = !!(ST.lan && ST.lan.enabled);
+    toast(r.shared ? ('已开启项目共享（共享第 ' + (r.shareRev || 1) + ' 版）' + (lanOn ? '' : '；开启局域网共享后电脑才能发现')) : '已取消项目共享');
+    await loadProjects(); await refreshLan(true);
+    if (ST.view === 'lan') render();
+    else if (ST.view === 'project' && ST.tab === 'export') render();
+  } else {
+    toast('操作失败：' + ((r && r.error) || '未知错误'), true);
+    if (ST.view === 'lan') render(); else if (ST.view === 'project' && ST.tab === 'export') render();
+  }
+}
+async function importShare(pid, sid, shareName){
+  try {
+    const peer = findPeer(pid); const share = findShare(peer, sid) || {};
+    const r = await api('lanFetchProject', { peerId: pid, shareId: sid });
+    if (!r || !r.ok) { toast('导入失败：' + ((r && r.error) || '未知错误'), true); return; }
+    let data; try { data = JSON.parse(r.text); } catch (e) { toast('导入失败：共享项目内容无效', true); return; }
+    if (!data || !data.pages) { toast('导入失败：共享项目内容无效', true); return; }
+    const rev = Number(r.rev != null ? r.rev : (r.shareRev || 0));
+    const peerName = r.peerName || (peer && peer.peerName) || '局域网';
+    const shareDisplay = shareName || share.projectName || r.projectName || r.name || '共享项目';
+    data.appMeta = (data.appMeta && typeof data.appMeta === 'object') ? data.appMeta : {};
+    data.appMeta.lanSource = { peerId: pid, peerName: peerName, shareId: sid, shareName: shareDisplay, rev: rev, owner: r.shareUpdatedBy || peerName, importedAt: Date.now() };
+    const text2 = JSON.stringify(data);
+    const existing = (ST.projects || []).find(p => p.lanSource && String(p.lanSource.peerId) === String(pid) && String(p.lanSource.shareId) === String(sid));
+    if (existing) {
+      const ok = await confirmBox('导入共享最新版本', '本机已有共享项目副本「' + (existing.projectName || existing.name) + '」（基于共享第 ' + (existing.lanSource.rev || 0) + ' 版），共享方最新为第 ' + rev + ' 版。\n\n点击「确定」：用共享最新版本覆盖本机副本（本机副本中尚未上传的修改将丢失）；点击「取消」：不覆盖。', '覆盖导入', '取消');
+      if (!ok) return;
+      if (ST.curId === existing.id) await flushSave();
+      const sr = await api('projectSave', { id: existing.id, text: text2, force: true });
+      if (sr && sr.ok) {
+        toast('已更新本机共享副本：' + (existing.name || ''));
+        await loadProjects();
+        if (ST.curId === existing.id) await openProject(existing.id);
+        if (ST.view === 'lan') render();
+      } else toast('导入失败：' + ((sr && sr.error) || '未知错误'), true);
+      return;
+    }
+    const name = shareDisplay + '（来自 ' + peerName + '）';
+    const cr = await api('projectImportText', { name: name, text: text2 });
+    if (cr && cr.ok) {
+      toast('已把共享项目导入到本机：' + cr.name + '（第 ' + rev + ' 版）');
+      await loadProjects();
+      if (ST.view === 'lan') render();
+    } else toast('导入失败：' + ((cr && cr.error) || '未知错误'), true);
+  } catch (e) { toast('导入失败：' + errText(e), true); }
+}
+async function pushCopy(id){
+  await flushSave();
+  const pr = (ST.projects || []).find(p => p.id === id) || (ST.curId === id && ST.curMeta ? { lanSource: (ST.proj.appMeta && ST.proj.appMeta.lanSource) } : null);
+  const src = pr && pr.lanSource;
+  if (!src || !src.peerId || !src.shareId) { toast('该项目不是局域网共享导入的副本', true); return; }
+  try {
+    const lr = await api('projectLoad', { id: id });
+    if (!lr || !lr.ok) { toast('读取本机副本失败：' + ((lr && lr.error) || '未知错误'), true); return; }
+    let data; try { data = JSON.parse(lr.text); } catch (e) { toast('本机副本内容无效', true); return; }
+    data.appMeta = (data.appMeta && typeof data.appMeta === 'object') ? data.appMeta : {};
+    data.appMeta.lanSource = Object.assign({}, src, { importedAt: src.importedAt || Date.now() });
+    const myName = (ST.lan && ST.lan.peerName) || (ST.info && ST.info.peerName) || '安卓设备';
+    const pushData = JSON.parse(JSON.stringify(data));
+    if (pushData.appMeta) delete pushData.appMeta.lanSource;
+    const res = await api('lanPushProject', { peerId: src.peerId, shareId: src.shareId, text: JSON.stringify(pushData), baseRev: Number(src.rev || 0), note: '来自「' + myName + '」的更新' });
+    if (res && res.ok && !res.conflict) {
+      const newRev = Number(res.shareRev != null ? res.shareRev : (Number(src.rev || 0) + 1));
+      data.appMeta.lanSource = Object.assign({}, src, { rev: newRev, lastUploadAt: Date.now() });
+      const sr = await api('projectSave', { id: id, text: JSON.stringify(data), force: true });
+      if (ST.curId === id && ST.proj) {
+        ST.proj.appMeta = ST.proj.appMeta || {}; ST.proj.appMeta.lanSource = data.appMeta.lanSource;
+        if (sr && sr.ok && sr.shareRev != null) { if (ST.curMeta) { ST.curMeta.shareRev = sr.shareRev; ST.curMeta.shared = !!sr.shared; } if (sr.shared) ST.baseRev = sr.shareRev; }
+      }
+      toast('已上传更新到共享项目（第 ' + newRev + ' 版）');
+      await loadProjects(); await refreshLan(true);
+      if (ST.view === 'lan') render(); else if (ST.view === 'project' && ST.curId === id) render();
+    } else if (res && res.conflict) {
+      toast('上传冲突：共享项目已被其他设备更新到第 ' + (res.shareRev || '?') + ' 版；请重新导入最新版本后再修改', true);
+      refreshLan(true);
+    } else {
+      toast('上传失败：' + ((res && res.error) || '未知错误'), true);
+    }
+  } catch (e) { toast('上传失败：' + errText(e), true); }
+}
+function openLogModal(title, note, logs){
+  modalResolve = null;
+  const items = (logs && logs.length) ? logs.map(l => '<div class="log-item"><div class="log-head"><b>' + esc(l.action || '更新') + '</b><span>第 ' + esc(l.rev || 0) + ' 版 · ' + esc(fmtDateTime(l.ts)) + (l.client_name ? ' · ' + esc(l.client_name) : '') + '</span></div>' + (l.note ? '<div class="log-note">' + esc(l.note) + '</div>' : '') + '</div>').join('') : '<div class="empty small"><div class="empty-title">暂无改动记录</div></div>';
+  openModal(modalHead(title) + '<div class="modal-body"><p class="hint">' + esc(note || '') + '</p><div class="log-list">' + items + '</div></div>' + modalFoot('<button type="button" class="btn primary" data-act="modal-close">关闭</button>'), { focus: false });
+}
+async function showRemoteLog(pid, sid, name){
+  try {
+    const r = await api('lanFetchLog', { peerId: pid, shareId: sid });
+    if (!r || !r.ok) { toast('读取改动记录失败：' + ((r && r.error) || '未知错误'), true); return; }
+    openLogModal('共享改动记录 · ' + (name || ''), '来自共享方设备的版本记录（按时间倒序）', r.logs || []);
+  } catch (e) { toast('读取改动记录失败：' + errText(e), true); }
+}
+async function showLocalLog(id, name){
+  try {
+    const r = await api('lanLocalLogs', { id: id });
+    openLogModal('共享改动记录 · ' + (name || ''), '记录本机共享项目的开启/取消共享、更新与版本冲突（按时间倒序）', (r && r.logs) || []);
+  } catch (e) { toast('读取改动记录失败：' + errText(e), true); }
+}
+
+/* ------------------------------ 设置页 ------------------------------ */
+function settingsHtml(){
+  const s = ST.settings || {}; const lan = ST.lan || s.lan || {};
+  return '<div class="page settings"><header class="appbar"><div class="appbar-main"><div class="appbar-title">设置</div><div class="appbar-sub">特控火调勘查通 · 安卓版 v' + esc(s.version || (ST.info && ST.info.version) || '1.0.0') + '</div></div></header>' +
+    '<div class="tab-body">' +
+    '<div class="card"><div class="card-title">局域网设备名称</div><div class="row-inline"><input id="setPeerName" class="input" value="' + esc(lan.peerName || s.peerName || '') + '" maxlength="40" placeholder="本机在局域网中的显示名称"><button type="button" class="btn primary" data-act="save-peer-name">保存</button></div><p class="hint">电脑端「局域网空间」看到的设备名；修改后自动广播。</p></div>' +
+    '<div class="card"><div class="card-title">数据与存储</div><div class="kv"><span>项目数量</span><b>' + esc(s.projectCount != null ? s.projectCount : (ST.projects || []).length) + ' 个项目</b></div><div class="kv"><span>数据库</span><b class="mono">' + esc(s.dbPath || '应用私有目录') + '</b></div><p class="hint">项目保存在本机应用数据库（SQLite）；卸载应用或清除应用数据会删除本机项目，请及时导出 .fsp 或通过局域网回传到电脑端备份。</p></div>' +
+    '<div class="card"><div class="card-title">与电脑端局域网对接</div><ul class="rules"><li>电脑端「特控火调勘查通」v3.x 在顶部「局域网」或设置页开启局域网共享（默认关闭）。</li><li>手机与电脑连接同一 Wi‑Fi，手机开启「局域网」页的共享开关后即可互相发现。</li><li>发现电脑共享项目后点击「导入到本机」生成本机副本；修改后可「上传更新到共享项目」，版本冲突时会拒绝覆盖并记录改动日志。</li><li>手机共享的项目会出现在电脑端「局域网空间」，电脑点「导入到本机」即可。</li><li>路由器若禁止 UDP 广播（48766），可在「局域网」页使用「手动添加设备」输入电脑 IP。</li></ul></div>' +
+    '<div class="card"><div class="card-title">使用范围说明</div><p class="hint">安卓版聚焦现场记录与局域网协同：项目基本信息、时间线、现场照片、现场备注、图纸预览（复用电脑端渲染引擎）与导出。平面图/方位图绘制、损失统计表编辑、询问/勘验笔录排版与视频分析请在电脑端完成；本机可预览图纸、查看统计摘要，并将修改随项目回传。</p></div>' +
+    '<div class="card"><div class="card-title">关于</div><div class="kv"><span>软件</span><b>特控火调勘查通 · 安卓版</b></div><div class="kv"><span>版本</span><b>v' + esc(s.version || '1.0.0') + '</b></div><div class="kv"><span>作者</span><b>刘灿</b></div><div class="kv"><span>版权</span><b>' + esc(APP_COPYRIGHT) + '</b></div><p class="hint">离线工具：不连接互联网、不上传云端；局域网共享与导出到局域网默认关闭，由用户手动开启。</p></div>' +
+    '</div>' + bottomNav('settings') + '</div>';
+}
+
+/* ------------------------------ 弹窗：新建 / 菜单 ------------------------------ */
+function openNewProjectModal(){
+  modalResolve = null;
+  openModal(modalHead('新建火灾项目') + '<div class="modal-body">' +
+    field('项目名称 *', '<input id="npName" class="input" maxlength="60" placeholder="如：XX 小区 3 栋 2 单元 501 室火灾">') +
+    field('起火单位（选填）', '<input id="npUnit" class="input" placeholder="单位 / 住宅名称">') +
+    field('起火地址（选填）', '<input id="npAddr" class="input" placeholder="详细地址">') +
+    '</div>' + modalFoot('<button type="button" class="btn" data-act="modal-close">取消</button><button type="button" class="btn primary" data-act="new-project-create">创建并打开</button>'));
+}
+async function createNewProject(){
+  const name = (($('npName') && $('npName').value) || '').trim();
+  if (!name) { toast('请输入项目名称', true); return; }
+  const info = { unit: (($('npUnit') && $('npUnit').value) || '').trim(), address: (($('npAddr') && $('npAddr').value) || '').trim() };
+  const r = await api('projectCreate', { name: name, info: info });
+  if (!r || !r.ok) { toast('创建失败：' + ((r && r.error) || '未知错误'), true); return; }
+  closeModal(null);
+  await loadProjects();
+  await openProject(r.folder);
+  toast('已创建项目：' + r.name);
+}
+async function renameProject(name){
+  const nm = String(name || '').trim();
+  if (!nm) { toast('项目名称不能为空', true); render(); return; }
+  if (ST.curMeta && nm === ST.curMeta.name) { if (ST.proj) ST.proj.projectName = nm; return; }
+  const r = await api('projectRename', { id: ST.curId, name: nm });
+  if (r && r.ok) {
+    if (ST.curMeta) { ST.curMeta.name = r.name; ST.curMeta.projectName = r.name; }
+    if (ST.proj) ST.proj.projectName = r.name;
+    if (r.shareRev != null && ST.curMeta) { ST.curMeta.shareRev = r.shareRev; if (ST.curMeta.shared) ST.baseRev = r.shareRev; }
+  } else { toast('重命名失败：' + ((r && r.error) || '未知错误'), true); render(); }
+}
+function openProjectMenu(){
+  const shared = !!(ST.curMeta && ST.curMeta.shared);
+  modalResolve = null;
+  openModal(modalHead('项目操作') + '<div class="modal-body menu-list">' +
+    '<button type="button" class="menu-item" data-act="menu-rename">重命名项目</button>' +
+    '<button type="button" class="menu-item" data-act="menu-share">' + (shared ? '取消共享到局域网' : '共享到局域网') + '</button>' +
+    '<button type="button" class="menu-item danger" data-act="delete-project">删除项目</button>' +
+    '</div>' + modalFoot('<button type="button" class="btn" data-act="modal-close">取消</button>'), { focus: false });
+}
+async function deleteProjectFlow(){
+  closeModal(null);
+  const name = (ST.proj && ST.proj.projectName) || '该项目';
+  const ok = await confirmBox('删除项目', '确定删除项目「' + name + '」吗？\n\n删除后本机无法恢复（已导出的 .fsp 文件和电脑端副本不受影响）。', '删除', '取消');
+  if (!ok) return;
+  clearTimeout(ST.saveTimer); ST.saveTimer = null; ST.dirty = false;
+  const r = await api('projectDelete', { id: ST.curId });
+  if (r && r.ok) {
+    toast('已删除项目');
+    ST.curId = null; ST.proj = null; ST.curMeta = null; ST.dirty = false; ST.saving = false; ST.view = 'home';
+    render(); await loadProjects(); render();
+  } else toast('删除失败：' + ((r && r.error) || '未知错误'), true);
+}
+async function importFileFlow(){
+  try {
+    const r = await api('importProjectFile', {});
+    if (!r || r.cancelled) return;
+    if (!r.ok) { toast('导入失败：' + ((r && r.error) || '未知错误'), true); return; }
+    let data; try { data = JSON.parse(r.text); } catch (e) { toast('导入失败：文件不是有效的项目文件', true); return; }
+    if (!data || !data.pages) { toast('导入失败：文件不是有效的项目文件', true); return; }
+    const nm = data.projectName || String(r.name || '').replace(/\.(fsp|json)$/i, '') || '导入项目';
+    const cr = await api('projectImportText', { name: nm, text: r.text });
+    if (cr && cr.ok) {
+      toast('已导入项目：' + cr.name);
+      await loadProjects();
+      if (ST.view === 'home' || ST.view === 'lan') render();
+    } else toast('导入失败：' + ((cr && cr.error) || '未知错误'), true);
+  } catch (e) { toast('导入失败：' + errText(e), true); }
+}
+
+/* ------------------------------ 全局事件 ------------------------------ */
+document.addEventListener('click', async e => {
+  const el = e.target.closest ? e.target.closest('[data-act]') : null;
+  if (!el) return;
+  const act = el.dataset.act;
+  try {
+    if (act === 'modal-mask') { if (e.target === el) closeModal(null); return; }
+    if (act === 'modal-close') { closeModal(null); return; }
+    if (act === 'modal-cancel') { closeModal(false); return; }
+    if (act === 'modal-ok') { closeModal(true); return; }
+    if (act === 'prompt-ok') { submitPrompt(); return; }
+    if (act === 'prompt-cancel') { closeModal(null); return; }
+    if (act === 'conflict-reload') { closeModal('reload'); return; }
+    if (act === 'conflict-overwrite') { closeModal('overwrite'); return; }
+    switch (act) {
+      case 'nav': {
+        const v = el.dataset.view;
+        if (v === 'home') await goHome(); else await switchTop(v);
+        return;
+      }
+      case 'go-lan': await switchTop('lan'); return;
+      case 'back': await goHome(); return;
+      case 'open-project': await openProject(el.dataset.id); return;
+      case 'new-project': openNewProjectModal(); return;
+      case 'new-project-create': await createNewProject(); return;
+      case 'import-file': await importFileFlow(); return;
+      case 'project-menu': openProjectMenu(); return;
+      case 'menu-rename': {
+        closeModal(null);
+        const cur = (ST.proj && ST.proj.projectName) || '';
+        const nm = await promptBox('重命名项目', '新的项目名称', cur, { placeholder: '项目名称' });
+        if (nm == null) return;
+        await renameProject(nm);
+        render();
+        return;
+      }
+      case 'menu-share': closeModal(null); await toggleShare(ST.curId, !(ST.curMeta && ST.curMeta.shared)); return;
+      case 'delete-project': await deleteProjectFlow(); return;
+      case 'tab': await switchTab(el.dataset.tab); return;
+      case 'draw-page': {
+        ST.drawPage = el.dataset.page === 'map' ? 'map' : 'plan';
+        render();
+        return;
+      }
+      case 'draw-retry': ST.drawLoadingFor = null; await requestDrawing(); return;
+      case 'draw-full': openDrawFull(); return;
+      case 'zoom-in': zoomDraw(0.25); return;
+      case 'zoom-out': zoomDraw(-0.25); return;
+      case 'zoom-reset': ST.zoom = 1; { const img = $('zoomImg'); if (img) img.style.width = '100%'; const btn = document.querySelector('[data-act="zoom-reset"]'); if (btn) btn.textContent = '100%'; } return;
+      case 'export-draw-png': await saveToPhone('png'); return;
+      case 'add-event': openEventModal(null); return;
+      case 'edit-event': if (el.dataset.id) openEventModal(el.dataset.id); return;
+      case 'ev-now': { const t = $('evTime'); if (t) { t.value = nowDisplayTime(); } return; }
+      case 'ev-save': await saveEventFromModal(el.dataset.id || ''); return;
+      case 'del-event': await deleteEventFlow(el.dataset.id); return;
+      case 'add-photo': await addPhotoFlow(el.dataset.source); return;
+      case 'view-photo': openPhotoModal(el.dataset.id); return;
+      case 'photo-save': savePhotoCaption(); return;
+      case 'photo-delete': await deletePhotoFlow(); return;
+      case 'save-phone': await saveToPhone(el.dataset.kind); return;
+      case 'lan-export': await exportToLan(el.dataset.kind); return;
+      case 'push-copy': await pushCopy(ST.curId); return;
+      case 'copy-log': await showLocalLog(ST.curId, (ST.proj && ST.proj.projectName) || ''); return;
+      case 'copy-text': {
+        const txt = el.dataset.text || '';
+        const r = await api('copyText', { text: txt });
+        if (r && r.ok) toast('已复制到剪贴板'); else toast('复制失败', true);
+        return;
+      }
+      case 'lan-refresh': await refreshLan(true); render(); return;
+      case 'lan-name': {
+        const cur = (ST.lan && ST.lan.peerName) || '';
+        const nm = await promptBox('修改设备名称', '本机在局域网中的显示名称（最多 40 字）', cur, { placeholder: '如：安卓-现场勘查手机' });
+        if (nm == null) return;
+        const r = await api('lanSetPeerName', { name: nm });
+        if (r && r.ok) { if (ST.lan) ST.lan.peerName = r.peerName; if (ST.info) ST.info.peerName = r.peerName; toast('设备名称已保存：' + r.peerName); await refreshLan(true); render(); }
+        else toast('保存失败：' + ((r && r.error) || '未知错误'), true);
+        return;
+      }
+      case 'lan-manual': {
+        const addr = await promptBox('手动添加设备', '输入电脑端 IP 或 IP:端口（默认端口 48765）', '', { placeholder: '如 192.168.1.100 或 192.168.1.100:48765', hint: '适用于路由器禁止 UDP 广播时；电脑端需已开启局域网共享。' });
+        if (addr == null) return;
+        const r = await api('lanAddManual', { addr: String(addr).trim() });
+        if (r && r.ok) { toast('已添加设备：' + ((r.peer && r.peer.peerName) || '')); await refreshLan(true); render(); }
+        else toast('添加失败：' + ((r && r.error) || '未知错误'), true);
+        return;
+      }
+      case 'lan-import': await importShare(el.dataset.peer, el.dataset.share, el.dataset.name); return;
+      case 'lan-rlog': await showRemoteLog(el.dataset.peer, el.dataset.share, el.dataset.name); return;
+      case 'lan-llog': await showLocalLog(el.dataset.id, el.dataset.name); return;
+      case 'lan-unshare': await toggleShare(el.dataset.id, false); return;
+      case 'lan-open': await openProject(el.dataset.id); return;
+      case 'lan-push': await pushCopy(el.dataset.id); return;
+      case 'save-peer-name': {
+        const inp = $('setPeerName'); const nm = ((inp && inp.value) || '').trim();
+        if (!nm) { toast('设备名称不能为空', true); return; }
+        const r = await api('settingsSet', { peerName: nm });
+        if (r && r.ok) { ST.settings = r; if (r.lan) ST.lan = r.lan; if (ST.info) ST.info.peerName = r.peerName; toast('设备名称已保存：' + r.peerName); render(); }
+        else toast('保存失败：' + ((r && r.error) || '未知错误'), true);
+        return;
+      }
+      default: return;
+    }
+  } catch (err) {
+    toast('操作失败：' + errText(err), true);
+  }
+});
+
+document.addEventListener('input', e => {
+  const el = e.target;
+  if (!el || !el.dataset) return;
+  const f = el.dataset.field;
+  if (!f || ST.view !== 'project' || !ST.proj) return;
+  if (f === 'projectName') { ST.proj.projectName = el.value; scheduleSave(); return; }
+  if (['unit', 'address', 'fireTime', 'investigator', 'notes'].indexOf(f) >= 0) {
+    const m = ensureMobile(ST.proj); m[f] = el.value; scheduleSave();
+  }
+});
+
+document.addEventListener('change', async e => {
+  const el = e.target;
+  if (!el) return;
+  try {
+    if (el.id === 'lanToggle') { await setLanEnabled(!!el.checked); return; }
+    if (el.id === 'projShareToggle') { await toggleShare(ST.curId, !!el.checked); return; }
+    if (el.dataset && el.dataset.change === 'rename' && el.dataset.field === 'projectName') {
+      if (ST.view === 'project' && ST.proj) { await renameProject(el.value); el.value = (ST.proj && ST.proj.projectName) || el.value; const t = document.querySelector('.appbar-title'); if (t) t.textContent = (ST.proj && ST.proj.projectName) || ''; }
+      return;
+    }
+    if (el.dataset && el.dataset.field === 'fireTime' && ST.view === 'project' && ST.proj) { ensureMobile(ST.proj).fireTime = el.value || ''; scheduleSave(); }
+  } catch (err) { toast('操作失败：' + errText(err), true); }
+});
+
+/* ------------------------------ 安卓返回键 / 生命周期 ------------------------------ */
+window.__tkBack = function(){
+  if (ST.modal) { closeModal(null); return 'handled'; }
+  if (ST.view === 'project') { goHome(); return 'handled'; }
+  if (ST.view !== 'home') { switchTop('home'); return 'handled'; }
+  return 'exit';
+};
+window.__tkPause = function(){ if (ST.curId && ST.dirty) { try { flushSave(); } catch (e) {} } };
+window.__tkResume = function(){ if (ST.view === 'lan' || ST.view === 'home') refreshLan(false); };
+window.addEventListener('pagehide', () => { if (ST.curId && ST.dirty) { try { flushSave(); } catch (e) {} } });
+
+/* ------------------------------ 启动 ------------------------------ */
+async function boot(){
+  try { const r = await api('appInfo', {}); if (r && r.ok) ST.info = r; } catch (e) {}
+  await loadProjects();
+  try { const st = await api('lanStatus', {}); if (st) ST.lan = st; } catch (e) {}
+  ST.view = 'home';
+  render();
+  setInterval(() => { if (ST.view === 'lan' || ST.view === 'home') refreshLan(false); }, 3200);
+}
+boot().catch(e => {
+  const app = $('app');
+  if (app) app.innerHTML = '<div class="empty" style="margin:40px 16px"><div class="empty-ico">⚠️</div><div class="empty-title">加载失败</div><div class="empty-sub">' + esc(errText(e)) + '</div></div>';
+});

@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>图纸渲染</title>
+<style>html,body{margin:0;padding:0;background:#fff;overflow:hidden}</style>
+</head>
+<body>
+<script src="js/core.js"></script>
+<script src="js/op3d_icons.js"></script>
+<script src="js/op3d_render.js"></script>
+<script src="js/catalog.js"></script>
+<script src="js/symbols.js"></script>
+<script src="js/render.js"></script>
+<script>
+(function(){
+  'use strict';
+  function send(msg){ try { parent.postMessage(msg, '*'); } catch (e) {} }
+  window.addEventListener('message', async function(ev){
+    var d = ev.data || {};
+    if (!d || d.tk !== 'render') return;
+    try {
+      var proj = normalizeProject(d.project);
+      window.project = proj;
+      var pg = (proj.pages && proj.pages[d.page]) ? proj.pages[d.page] : proj.pages.plan;
+      if (typeof ensureImagesLoaded === 'function') { try { await ensureImagesLoaded(pg); } catch (e) {} }
+      var c = renderPageToCanvas(pg, Number(d.dpi) || 110);
+      var dataUrl = c.toDataURL('image/png');
+      send({ tk: 'rendered', id: d.id, ok: true, dataUrl: dataUrl, width: c.width, height: c.height });
+    } catch (e) {
+      send({ tk: 'renderError', id: d.id, ok: false, error: String((e && e.message) || e) });
+    }
+  });
+  send({ tk: 'ready' });
+})();
+</script>
+</body>
+</html>
