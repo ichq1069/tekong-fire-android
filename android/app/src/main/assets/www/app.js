@@ -310,7 +310,7 @@ function homeHtml(){
   const info = ST.info || {};
   return '<div class="page home">' +
     '<header class="hero">' +
-      '<div class="hero-top"><div class="brand"><span class="brand-flame">🔥</span><div><div class="brand-name">特控火调勘查通</div><div class="brand-sub">安卓版 · v' + esc(info.version || '1.0.0') + ' · 离线现场记录与局域网协同</div></div></div>' +
+      '<div class="hero-top"><div class="brand"><span class="brand-flame">🔥</span><div><div class="brand-name">特控火调勘查通</div><div class="brand-sub">安卓版 v' + esc(info.version || '1.0.0') + ' · 局域网协同</div></div></div>' +
       '<button type="button" class="hero-pill' + (lanOn ? ' on' : '') + '" data-act="go-lan"><i></i>' + (lanOn ? '局域网已开启' : '局域网未开启') + '</button></div>' +
       '<div class="hero-note">离线工具 · 项目数据仅保存在本机；局域网共享默认关闭，导出到局域网由您手动触发。</div>' +
       '<div class="hero-actions">' +
