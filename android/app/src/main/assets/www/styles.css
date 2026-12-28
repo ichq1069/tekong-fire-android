@@ -143,6 +143,16 @@ img{max-width:100%}
 .photo-count{position:absolute;right:4px;bottom:4px;font-size:9.5px;background:rgba(0,0,0,.55);color:#fff;border-radius:6px;padding:1px 5px}
 .photo-cap{position:absolute;left:0;right:0;bottom:0;font-size:10.5px;color:#fff;background:linear-gradient(transparent,rgba(0,0,0,.65));padding:14px 6px 4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .photo-dir{position:absolute;left:4px;top:4px;max-width:calc(100% - 8px);font-size:10px;line-height:1.25;font-weight:600;color:#fff;background:rgba(198,47,47,.9);border-radius:6px;padding:2px 6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;box-shadow:0 1px 4px rgba(0,0,0,.25)}
+.photo-compass{display:flex;align-items:center;gap:8px;margin:8px 14px 0;max-width:760px;padding:8px 10px;border:1px solid #e2e6ec;border-radius:11px;background:#f7f9fc}
+.photo-compass.off{opacity:.78}
+.photo-compass .pc-arrow{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;border-radius:50%;background:#c62f2f;color:#fff;font-size:15px;font-weight:700;flex:0 0 auto;transition:transform .25s ease}
+.photo-compass.off .pc-arrow{background:#aab3bf}
+.photo-compass .pc-text{font-size:13px;color:#2b3440;flex:1 1 auto;min-width:0}
+.photo-compass .pc-text b{color:#b32424}
+.photo-compass .pc-text small{color:#6b7480;font-size:11px;margin-left:2px}
+.photo-compass .pc-tip{font-size:11px;color:#6b7480;flex:0 0 auto}
+.photo-fresh-tip{font-size:12.5px;line-height:1.55;color:#1f4d33;background:#eef9f2;border:1px solid #bfe6cf;border-radius:10px;padding:8px 10px;margin-bottom:10px}
+.photo-fresh-tip b{color:#0f7a3d}
 .photo-full{border-radius:12px;overflow:hidden;background:#111;margin-bottom:12px;display:flex;justify-content:center}
 .photo-full img{max-height:52vh;width:auto;display:block}
 

@@ -17,6 +17,10 @@ import java.util.Map;
 public class SqliteStore extends SQLiteOpenHelper implements ShareStore {
     private static final String DB_NAME = "tekong_fire_android.db";
     private static final int DB_VERSION = 1;
+    /** 列表/元数据查询列（不含 json）：大项目 json 可达数十 MB，禁止随元数据一起 SELECT *。 */
+    private static final String META_COLS = "id,name,content_hash,created_at,updated_at,revision,shared,share_rev,share_updated_at,share_updated_by";
+    /** SQLite CursorWindow 单行上限约 2MB，大 JSON 分块读取（字符数）。 */
+    private static final int JSON_CHUNK_CHARS = 128 * 1024;
 
     public SqliteStore(Context ctx) {
         super(ctx.getApplicationContext(), DB_NAME, null, DB_VERSION);
@@ -44,7 +48,6 @@ public class SqliteStore extends SQLiteOpenHelper implements ShareStore {
         Map<String, Object> m = new HashMap<>();
         m.put("id", c.getString(c.getColumnIndexOrThrow("id")));
         m.put("name", c.getString(c.getColumnIndexOrThrow("name")));
-        m.put("json", c.getString(c.getColumnIndexOrThrow("json")));
         m.put("content_hash", c.getString(c.getColumnIndexOrThrow("content_hash")));
         m.put("created_at", c.getLong(c.getColumnIndexOrThrow("created_at")));
         m.put("updated_at", c.getLong(c.getColumnIndexOrThrow("updated_at")));
@@ -57,7 +60,7 @@ public class SqliteStore extends SQLiteOpenHelper implements ShareStore {
     }
 
     private static Map<String, Object> rowById(SQLiteDatabase db, String id) {
-        Cursor c = db.rawQuery("SELECT * FROM projects WHERE id=?", new String[]{String.valueOf(id)});
+        Cursor c = db.rawQuery("SELECT " + META_COLS + " FROM projects WHERE id=?", new String[]{String.valueOf(id)});
         try {
             if (c.moveToFirst()) return rowFrom(c);
         } finally {
@@ -66,12 +69,46 @@ public class SqliteStore extends SQLiteOpenHelper implements ShareStore {
         return null;
     }
 
+    /**
+     * 读取项目 JSON。Android CursorWindow 单行容量约 2MB，含多张照片的项目 JSON 常超过该上限，
+     * 直接 SELECT json 会报 "Row too big to fit into CursorWindow"；改用 length() + substr() 分块读取拼接。
+     */
+    private static String readJson(SQLiteDatabase db, String id) {
+        String sid = String.valueOf(id);
+        long len = -1;
+        Cursor c = db.rawQuery("SELECT length(json) FROM projects WHERE id=?", new String[]{sid});
+        try {
+            if (c.moveToFirst() && !c.isNull(0)) len = c.getLong(0);
+        } finally {
+            c.close();
+        }
+        if (len <= 0) return "";
+        StringBuilder sb = new StringBuilder((int) Math.min(len, 16L * 1024 * 1024));
+        for (long off = 0; off < len; off += JSON_CHUNK_CHARS) {
+            Cursor c2 = db.rawQuery("SELECT substr(json," + (off + 1) + "," + JSON_CHUNK_CHARS + ") FROM projects WHERE id=?", new String[]{sid});
+            try {
+                if (c2.moveToFirst() && !c2.isNull(0)) {
+                    String part = c2.getString(0);
+                    if (part == null || part.isEmpty()) break;
+                    sb.append(part);
+                }
+            } finally {
+                c2.close();
+            }
+        }
+        return sb.toString();
+    }
+
     public synchronized List<Map<String, Object>> list() {
         List<Map<String, Object>> out = new ArrayList<>();
         SQLiteDatabase db = getReadableDatabase();
-        Cursor c = db.rawQuery("SELECT * FROM projects ORDER BY updated_at DESC", null);
+        Cursor c = db.rawQuery("SELECT " + META_COLS + " FROM projects ORDER BY updated_at DESC", null);
         try {
-            while (c.moveToNext()) out.add(rowFrom(c));
+            while (c.moveToNext()) {
+                Map<String, Object> row = rowFrom(c);
+                row.put("json", readJson(db, ProjectModel.str(row.get("id"))));
+                out.add(row);
+            }
         } finally {
             c.close();
         }
@@ -79,7 +116,10 @@ public class SqliteStore extends SQLiteOpenHelper implements ShareStore {
     }
 
     public synchronized Map<String, Object> get(String id) {
-        return rowById(getReadableDatabase(), id);
+        SQLiteDatabase db = getReadableDatabase();
+        Map<String, Object> row = rowById(db, id);
+        if (row != null) row.put("json", readJson(db, id));
+        return row;
     }
 
     public synchronized int count() {
@@ -310,7 +350,7 @@ public class SqliteStore extends SQLiteOpenHelper implements ShareStore {
                 return res;
             }
             String uname = uniqueName(db, newName, pid);
-            String oldText = ProjectModel.str(row.get("json"));
+            String oldText = readJson(db, pid);
             String text2 = oldText;
             try {
                 JSONObject data = new JSONObject(oldText);
@@ -383,12 +423,12 @@ public class SqliteStore extends SQLiteOpenHelper implements ShareStore {
     public synchronized List<Map<String, Object>> sharedMeta() {
         List<Map<String, Object>> out = new ArrayList<>();
         SQLiteDatabase db = getReadableDatabase();
-        Cursor c = db.rawQuery("SELECT * FROM projects WHERE shared<>0 ORDER BY updated_at DESC", null);
+        Cursor c = db.rawQuery("SELECT " + META_COLS + " FROM projects WHERE shared<>0 ORDER BY updated_at DESC", null);
         try {
             while (c.moveToNext()) {
                 Map<String, Object> row = rowFrom(c);
                 String pn = ProjectModel.str(row.get("name"));
-                String json = ProjectModel.str(row.get("json"));
+                String json = readJson(db, ProjectModel.str(row.get("id")));
                 try { pn = new JSONObject(json).optString("projectName", pn); } catch (Exception ignore) {}
                 Map<String, Object> m = new HashMap<>();
                 m.put("id", row.get("id"));
@@ -409,9 +449,10 @@ public class SqliteStore extends SQLiteOpenHelper implements ShareStore {
 
     @Override
     public synchronized Map<String, Object> shareData(String id) {
-        Map<String, Object> row = rowById(getReadableDatabase(), id);
+        SQLiteDatabase db = getReadableDatabase();
+        Map<String, Object> row = rowById(db, id);
         if (row == null || !ProjectModel.bool(row.get("shared"))) return null;
-        String json = ProjectModel.str(row.get("json"));
+        String json = readJson(db, id);
         String pn = ProjectModel.str(row.get("name"));
         try { pn = new JSONObject(json).optString("projectName", pn); } catch (Exception ignore) {}
         Map<String, Object> m = new HashMap<>();

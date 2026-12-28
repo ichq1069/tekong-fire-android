@@ -4,6 +4,7 @@ import android.Manifest;
 import android.app.Activity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
@@ -16,8 +17,10 @@ import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
 import android.media.ExifInterface;
 import android.media.MediaRecorder;
+import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Environment;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.speech.RecognizerIntent;
@@ -38,8 +41,11 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -52,6 +58,7 @@ public class AppApi {
     private static final int REQ_SAVE_FILE = 2004;
     private static final int REQ_SPEECH = 2005;
     private static final int REQ_AUDIO_PERM = 2010;
+    private static final int REQ_STORAGE_PERM = 2011;
     private static final String WECHAT_PKG = "com.tencent.mm";
 
     private final MainActivity activity;
@@ -162,6 +169,7 @@ public class AppApi {
                 case "settingsGet": return settingsGet();
                 case "settingsSet": return settingsSet(args);
                 case "pickPhoto": return pickPhoto(args);
+                case "compassNow": return compassNow();
                 case "importProjectFile": return importProjectFile();
                 case "saveFile": return saveFile(args);
                 case "shareFile": return shareFile(args);
@@ -448,6 +456,10 @@ public class AppApi {
                     return err("当前手机没有可用的系统相机应用，请改用「从相册选择」");
                 }
             } catch (Exception ignore) {}
+            // Android 9 及以下写公共相册需要存储权限；拒绝也不影响拍照，只是不写相册
+            try {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q && !hasLegacyStoragePermission()) ensureLegacyStoragePermission();
+            } catch (Exception ignore) {}
         }
         CompletableFuture<JSONObject> fut = begin(camera ? "camera" : "photo_gallery");
         if (camera) {
@@ -602,6 +614,7 @@ public class AppApi {
         }
         if (p == null || p.future == null) return;
         JSONObject res = new JSONObject();
+        boolean defer = false;
         try {
             if (requestCode == REQ_SAVE_FILE) {
                 if (resultCode == Activity.RESULT_OK && data != null && data.getData() != null) {
@@ -624,27 +637,57 @@ public class AppApi {
                     res.put("ok", false).put("cancelled", true);
                 }
             } else if (requestCode == REQ_CAMERA) {
-                float heading = camHeading;
-                float tiltZ = camTiltZ;
+                float preHeading = camHeading;
+                float preTilt = camTiltZ;
                 stopAzimuthTracking();
                 if (resultCode == Activity.RESULT_OK) {
                     File f = new File(p.cameraPath);
                     if (!f.exists() || f.length() == 0) {
                         res.put("ok", false).put("error", "未获取到照片（相机可能被取消）");
+                        try { f.delete(); } catch (Exception ignore) {}
                     } else {
                         JSONObject ph = compressFile(f, "现场照片_" + System.currentTimeMillis() + ".jpg");
-                        if (ph != null) {
-                            String camDir = directionFromCamera(heading, tiltZ);
-                            if (camDir != null) ph.put("direction", camDir);
-                            if (!Float.isNaN(heading)) ph.put("azimuth", Math.round(heading) % 360);
-                        }
                         JSONArray arr = new JSONArray();
                         if (ph != null) arr.put(ph);
-                        if (arr.length() == 0) res.put("ok", false).put("error", "照片读取失败");
-                        else res.put("ok", true).put("photos", arr);
+                        final JSONObject fout = new JSONObject();
+                        if (arr.length() == 0) {
+                            fout.put("ok", false).put("error", "照片读取失败");
+                            try { f.delete(); } catch (Exception ignore) {}
+                            res = fout;
+                        } else {
+                            fout.put("ok", true).put("photos", arr);
+                            res = fout;
+                            final Pending fp = p;
+                            final JSONObject fph = ph;
+                            final float fpreH = preHeading;
+                            final float fpreTilt = preTilt;
+                            final long nowMs = System.currentTimeMillis();
+                            // 原生相机在前台时已回到本应用，重新采样一次方位（后台期间传感器可能不更新，旧值会滞后/为空）；
+                            // 同时把原始照片另存到手机相册，均在后台线程完成，完成后才回传结果。
+                            Thread th = new Thread(() -> {
+                                try {
+                                    float h = fpreH, tz = fpreTilt;
+                                    float[] fresh = sampleDirectionOnce(900);
+                                    if (fresh != null) { h = fresh[0]; tz = fresh[1]; }
+                                    if (fph != null) {
+                                        String camDir = directionFromCamera(h, tz);
+                                        if (camDir != null) fph.put("direction", camDir);
+                                        if (!Float.isNaN(h)) fph.put("azimuth", Math.round(h) % 360);
+                                    }
+                                } catch (Exception ignore) {}
+                                boolean saved = false;
+                                try { saved = saveFileToGallery(f, galleryPhotoName(nowMs), nowMs); } catch (Exception ignore) {}
+                                try { fout.put("savedToGallery", saved); } catch (Exception ignore) {}
+                                try { f.delete(); } catch (Exception ignore) {}
+                                fp.future.complete(fout);
+                            }, "tk-photo-finish");
+                            defer = true;
+                            try { th.start(); }
+                            catch (Exception e) { defer = false; res = err("照片处理失败：" + e.getMessage()); }
+                        }
                     }
-                    try { f.delete(); } catch (Exception ignore) {}
                 } else {
+                    try { if (p.cameraPath != null) new File(p.cameraPath).delete(); } catch (Exception ignore) {}
                     res.put("ok", false).put("cancelled", true);
                 }
             } else if (requestCode == REQ_PICK_PHOTO) {
@@ -695,7 +738,7 @@ public class AppApi {
         } catch (Exception e) {
             res = err("处理失败：" + (e.getMessage() == null ? String.valueOf(e) : e.getMessage()));
         }
-        p.future.complete(res);
+        if (!defer) p.future.complete(res);
     }
 
     /* ============================== 录音 / 语音转文字 ============================== */
@@ -727,7 +770,7 @@ public class AppApi {
 
     /** 由 MainActivity.onRequestPermissionsResult 调用。 */
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
-        if (requestCode != REQ_AUDIO_PERM) return;
+        if (requestCode != REQ_AUDIO_PERM && requestCode != REQ_STORAGE_PERM) return;
         boolean granted = grantResults != null && grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
         Pending p;
         synchronized (this) {
@@ -1037,6 +1080,194 @@ public class AppApi {
         if (tiltZ <= -0.72f) return "由上至下";
         if (tiltZ >= 0.72f) return "由下至上";
         return null;
+    }
+
+    /** 照片页「方向预览」：采样当前手机朝向，返回 direction（与素材库同款 10 选项）与 azimuth。 */
+    private JSONObject compassNow() {
+        float[] r = sampleDirectionOnce(900);
+        if (r == null) return err("当前设备没有可用的方向传感器，请拍照后手动选择拍摄方位");
+        JSONObject o = new JSONObject();
+        try {
+            String dir = directionFromCamera(r[0], r[1]);
+            o.put("ok", true);
+            o.put("direction", dir == null ? "" : dir);
+            if (!Float.isNaN(r[0])) o.put("azimuth", Math.round(r[0]) % 360);
+        } catch (Exception ignore) {}
+        return o;
+    }
+
+    /**
+     * 独立采样一次当前朝向：返回 {heading(0..360 或 NaN), tiltZ}；
+     * 没有方向传感器或在 timeoutMs 内没有读数时返回 null。可在任意后台线程调用。
+     */
+    private float[] sampleDirectionOnce(long timeoutMs) {
+        try {
+            SensorManager mgr = (SensorManager) activity.getSystemService(Context.SENSOR_SERVICE);
+            if (mgr == null) return null;
+            Sensor rot = mgr.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR);
+            Sensor acc = rot == null ? mgr.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) : null;
+            Sensor mag = rot == null ? mgr.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD) : null;
+            if (rot == null && (acc == null || mag == null)) return null;
+            final boolean useRot = rot != null;
+            final Object lock = new Object();
+            final float[] out = {Float.NaN, 0f};
+            final boolean[] got = {false};
+            final float[] aVals = new float[3];
+            final float[] mVals = new float[3];
+            final boolean[] has = {false, false};
+            SensorEventListener l = new SensorEventListener() {
+                @Override
+                public void onSensorChanged(SensorEvent ev) {
+                    try {
+                        float[] rm = new float[9];
+                        if (useRot) {
+                            SensorManager.getRotationMatrixFromVector(rm, ev.values);
+                        } else {
+                            if (ev.sensor.getType() == Sensor.TYPE_ACCELEROMETER) {
+                                System.arraycopy(ev.values, 0, aVals, 0, 3); has[0] = true;
+                            } else if (ev.sensor.getType() == Sensor.TYPE_MAGNETIC_FIELD) {
+                                System.arraycopy(ev.values, 0, mVals, 0, 3); has[1] = true;
+                            }
+                            if (!(has[0] && has[1]) || !SensorManager.getRotationMatrix(rm, null, aVals, mVals)) return;
+                        }
+                        float cx = -rm[2], cy = -rm[5], cz = -rm[8];
+                        out[1] = cz;
+                        if (Math.abs(cz) > 0.72f) {
+                            out[0] = Float.NaN;
+                        } else {
+                            double deg = Math.toDegrees(Math.atan2(cx, cy));
+                            if (deg < 0) deg += 360.0;
+                            out[0] = (float) deg;
+                        }
+                        synchronized (lock) { got[0] = true; lock.notifyAll(); }
+                    } catch (Exception ignore) {}
+                }
+                @Override
+                public void onAccuracyChanged(Sensor sensor, int accuracy) {}
+            };
+            if (useRot) {
+                mgr.registerListener(l, rot, SensorManager.SENSOR_DELAY_UI);
+            } else {
+                mgr.registerListener(l, acc, SensorManager.SENSOR_DELAY_UI);
+                mgr.registerListener(l, mag, SensorManager.SENSOR_DELAY_UI);
+            }
+            try {
+                long deadline = System.currentTimeMillis() + Math.max(100L, timeoutMs);
+                synchronized (lock) {
+                    while (!got[0]) {
+                        long rem = deadline - System.currentTimeMillis();
+                        if (rem <= 0) break;
+                        lock.wait(rem);
+                    }
+                    if (got[0]) {
+                        long extraEnd = System.currentTimeMillis() + Math.min(180L, Math.max(0L, deadline - System.currentTimeMillis()));
+                        while (System.currentTimeMillis() < extraEnd) {
+                            long r2 = extraEnd - System.currentTimeMillis();
+                            if (r2 > 0) lock.wait(r2);
+                        }
+                    }
+                }
+            } catch (InterruptedException ie) {
+                try { Thread.currentThread().interrupt(); } catch (Exception ignore) {}
+            } finally {
+                try { mgr.unregisterListener(l); } catch (Exception ignore) {}
+            }
+            if (!got[0]) return null;
+            synchronized (lock) { return new float[]{out[0], out[1]}; }
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /* ============================== 写入手机相册 ============================== */
+
+    private boolean hasLegacyStoragePermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) return true;
+        try {
+            return ContextCompat.checkSelfPermission(activity, Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** Android 9 及以下申请存储权限（仅用于把拍照原始照片另存到公共相册；拒绝不影响拍照）。 */
+    private boolean ensureLegacyStoragePermission() {
+        if (hasLegacyStoragePermission()) return true;
+        try {
+            CompletableFuture<JSONObject> fut = begin("permission");
+            activity.runOnUiThread(() -> {
+                try {
+                    activity.requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, REQ_STORAGE_PERM);
+                } catch (Exception e) {
+                    synchronized (AppApi.this) {
+                        if (pending != null && pending.future == fut) pending = null;
+                    }
+                    fut.complete(err("无法申请存储权限：" + e.getMessage()));
+                }
+            });
+            JSONObject r = waitFuture(fut);
+            return r != null && r.optBoolean("granted", false);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static String galleryPhotoName(long ms) {
+        try { return "现场照片_" + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(new Date(ms)) + ".jpg"; }
+        catch (Exception e) { return "现场照片_" + ms + ".jpg"; }
+    }
+
+    private static void copyFileToStream(File src, OutputStream os) throws Exception {
+        try (FileInputStream in = new FileInputStream(src)) {
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = in.read(buf)) != -1) os.write(buf, 0, n);
+        }
+    }
+
+    /** 把拍摄的原始照片另存到手机相册「特控火调勘查通」：Android 10+ 走 MediaStore（无需权限），旧系统写公共 Pictures 并扫描。 */
+    private boolean saveFileToGallery(File src, String displayName, long takenAt) {
+        if (src == null || !src.exists() || src.length() == 0) return false;
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ContentValues cv = new ContentValues();
+                cv.put(MediaStore.Images.Media.DISPLAY_NAME, displayName);
+                cv.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg");
+                cv.put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/特控火调勘查通");
+                cv.put(MediaStore.Images.Media.DATE_TAKEN, takenAt);
+                cv.put(MediaStore.Images.Media.IS_PENDING, 1);
+                Uri uri = activity.getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
+                if (uri == null) return false;
+                OutputStream os = null;
+                try {
+                    os = activity.getContentResolver().openOutputStream(uri);
+                    if (os == null) throw new IOException("无法写入相册");
+                    copyFileToStream(src, os);
+                    os.flush();
+                } catch (Exception e) {
+                    try { activity.getContentResolver().delete(uri, null, null); } catch (Exception ignore) {}
+                    return false;
+                } finally {
+                    try { if (os != null) os.close(); } catch (Exception ignore) {}
+                }
+                ContentValues done = new ContentValues();
+                done.put(MediaStore.Images.Media.IS_PENDING, 0);
+                try { activity.getContentResolver().update(uri, done, null, null); } catch (Exception ignore) {}
+                return true;
+            }
+            if (!hasLegacyStoragePermission()) return false;
+            File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "特控火调勘查通");
+            if (!dir.exists() && !dir.mkdirs()) return false;
+            File dst = new File(dir, displayName);
+            try (FileOutputStream fo = new FileOutputStream(dst)) {
+                copyFileToStream(src, fo);
+                fo.flush();
+            }
+            try { MediaScannerConnection.scanFile(activity, new String[]{dst.getAbsolutePath()}, new String[]{"image/jpeg"}, null); } catch (Exception ignore) {}
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     private static String safeFilename(String name) {

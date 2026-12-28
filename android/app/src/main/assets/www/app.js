@@ -17,7 +17,8 @@ const ST = {
   dirty: false, saving: false, saveTimer: null, savedAt: 0,
   drawPage: 'plan', drawCache: {}, drawLoadingFor: null, zoom: 1,
   modal: false, photoModalId: null, viewerSeq: 0, viewerPending: {}, lastLanSig: '',
-  sketch: null, thumbs: {}, kpAudio: null, kpRecording: false, kpRecTimer: null, kpRecStartedAt: 0
+  sketch: null, thumbs: {}, kpAudio: null, kpRecording: false, kpRecTimer: null, kpRecStartedAt: 0,
+  compassTimer: null, compassSeq: 0
 };
 
 /* ------------------------------ 基础工具 ------------------------------ */
@@ -256,6 +257,7 @@ function render(){
   } else {
     app.innerHTML = homeHtml();
   }
+  syncPhotoCompass();
 }
 
 async function goHome(){
@@ -538,6 +540,48 @@ async function deleteEventFlow(id){
 /* ------------------------------ 现场照片（原生相机 + 拍摄方位） ------------------------------ */
 /* 与电脑端「素材库 → 拍摄方向」完全一致的 10 个选项；导入电脑端后素材库直接显示方位 */
 const PHOTO_DIRECTIONS = ['由东向西', '由西向东', '由南向北', '由北向南', '由东北向西南', '由西南向东北', '由西北向东南', '由东南向西北', '由上至下', '由下至上'];
+let compassBusy = false;
+function stopCompassPreview(){
+  if (ST.compassTimer) { clearInterval(ST.compassTimer); ST.compassTimer = null; }
+  ST.compassSeq = (ST.compassSeq || 0) + 1;
+}
+function syncPhotoCompass(){
+  const need = ST.view === 'project' && ST.tab === 'photos' && !!ST.proj && !document.hidden;
+  if (!need) { stopCompassPreview(); return; }
+  if (ST.compassTimer) return;
+  ST.compassSeq = (ST.compassSeq || 0) + 1;
+  compassTick();
+  ST.compassTimer = setInterval(compassTick, 1200);
+}
+async function compassTick(){
+  if (compassBusy) return;
+  const box = $('photoCompass'); if (!box) return;
+  compassBusy = true; const seq = ST.compassSeq;
+  try {
+    const r = await api('compassNow', {});
+    if (seq !== ST.compassSeq) return;
+    const el = $('photoCompass'); if (!el) return;
+    const d = $('pcDir'), g = $('pcDeg'), dl = $('pcDial');
+    if (r && r.ok && r.direction) {
+      el.classList.remove('off');
+      if (d) d.textContent = r.direction;
+      if (g) g.textContent = r.azimuth != null ? ('约 ' + r.azimuth + '°') : '';
+      if (dl) dl.style.transform = 'rotate(' + (r.azimuth != null ? r.azimuth : 0) + 'deg)';
+      el.title = '手机方向传感器实时预览（拍照时自动记录该方位）';
+    } else if (r && r.ok) {
+      el.classList.add('off');
+      if (d) d.textContent = '水平朝向检测中…';
+      if (g) g.textContent = '';
+    } else {
+      el.classList.add('off');
+      if (d) d.textContent = '方向传感器不可用，拍照后请手动选择方位';
+      if (g) g.textContent = '';
+      el.title = (r && r.error) || '';
+    }
+  } catch (e) {
+    const el = $('photoCompass'); if (el) el.classList.add('off');
+  } finally { compassBusy = false; }
+}
 function photoDirOptions(cur){
   const v = String(cur || '');
   let opts = '<option value="">未设置</option>';
@@ -553,7 +597,12 @@ function photosHtml(photos){
     '<span class="photo-count">' + esc(fmtBytes(ph.size || 0)) + '</span>' + (ph.caption ? '<span class="photo-cap">' + esc(ph.caption) + '</span>' : '') + '</div>').join('') + '</div>'
     : '<div class="empty small"><div class="empty-ico">📷</div><div class="empty-title">还没有现场照片</div><div class="empty-sub">拍摄或从相册选择照片，自动压缩后保存到项目，可随项目回传电脑端。</div></div>';
   return '<div class="photo-actions"><button type="button" class="btn primary" data-act="add-photo" data-source="camera">📷 拍照</button><button type="button" class="btn" data-act="add-photo" data-source="gallery">🖼 从相册选择</button></div>' +
-    grid + '<p class="hint">照片压缩为 JPEG（最长边 1600 像素）存入项目，随 .fsp 项目文件与局域网共享传递；「拍照」调用系统原生相机，并按手机指南针自动记录拍摄方位（与电脑端素材库的拍摄方向同一组选项，可点照片修改）；导入电脑端后照片与方位直接载入素材库。</p>';
+    '<div id="photoCompass" class="photo-compass off" title="手机方向传感器实时预览">' +
+      '<span class="pc-arrow" id="pcDial">↑</span>' +
+      '<span class="pc-text">当前方向：<b id="pcDir">检测中…</b> <small id="pcDeg"></small></span>' +
+      '<span class="pc-tip">拍照自动记录</span>' +
+    '</div>' +
+    grid + '<p class="hint">照片压缩为 JPEG（最长边 1600 像素）存入项目，随 .fsp 项目文件与局域网共享传递；「拍照」调用系统原生相机，并按手机方向传感器自动记录拍摄方位（与电脑端素材库的拍摄方向同一组选项，可点照片修改），原始照片同时存入手机相册「特控火调勘查通」；导入电脑端后照片与方位直接载入素材库。</p>';
 }
 async function addPhotoFlow(source){
   try {
@@ -561,17 +610,22 @@ async function addPhotoFlow(source){
     if (!r || r.cancelled) return;
     if (!r.ok) { toast('添加照片失败：' + ((r && r.error) || '未知错误'), true); return; }
     const m = ensureMobile(ST.proj); m.photos = m.photos || [];
-    (r.photos || []).forEach(ph => m.photos.push(ph));
+    const added = r.photos || [];
+    added.forEach(ph => m.photos.push(ph));
     render(); await flushSave(true);
-    const firstDir = (r.photos || []).map(x => x && x.direction).find(Boolean);
-    if (r.photos && r.photos.length) toast('已添加 ' + r.photos.length + ' 张照片' + (firstDir ? '（拍摄方位：' + firstDir + '）' : ''));
+    const firstDir = added.map(x => x && x.direction).find(Boolean);
+    if (added.length) toast('已添加 ' + added.length + ' 张照片' + (firstDir ? '（拍摄方位：' + firstDir + '）' : '') + (r.savedToGallery ? '，已存入手机相册' : ''));
     if (JSON.stringify(ST.proj).length > 42 * 1024 * 1024) toast('项目体积较大，局域网传输可能变慢，建议控制照片数量', true);
+    // 拍照返回后自动打开预览：显示照片与自动识别的拍摄方位，可确认/修改后保存
+    if ((source === 'camera') && added.length === 1 && added[0] && added[0].id) openPhotoModal(added[0].id, { fresh: true, savedToGallery: !!r.savedToGallery });
   } catch (e) { toast('添加照片失败：' + errText(e), true); }
 }
-function openPhotoModal(id){
+function openPhotoModal(id, opts){
+  opts = opts || {};
   const photos = ensureMobile(ST.proj).photos || []; const ph = photos.find(x => x.id === id); if (!ph) return;
   ST.photoModalId = id; modalResolve = null;
-  openModal(modalHead('现场照片') + '<div class="modal-body"><div class="photo-full"><img src="' + ph.dataUrl + '" alt=""></div>' +
+  const freshTip = opts.fresh ? ('<div class="photo-fresh-tip">拍摄完成，已自动识别拍摄方位：<b>' + esc(ph.direction || '未识别，请手动选择') + '</b>' + (ph.azimuth != null ? ('（约 ' + esc(ph.azimuth) + '°）') : '') + (opts.savedToGallery ? '；照片已同时存入手机相册「特控火调勘查通」' : '') + '。可在下方确认或修改方位与说明，点「保存」或「关闭」返回。</div>') : '';
+  openModal(modalHead('现场照片') + '<div class="modal-body">' + freshTip + '<div class="photo-full"><img src="' + ph.dataUrl + '" alt=""></div>' +
     field('拍摄方位', '<select id="phDirection" class="input">' + photoDirOptions(ph.direction) + '</select>') +
     field('照片说明', '<input id="phCaption" class="input" value="' + esc(ph.caption || '') + '" placeholder="拍摄位置 / 内容说明">') +
     '<p class="hint">' + esc(fmtDateTime(ph.addedAt)) + ' · ' + esc(ph.width || '') + '×' + esc(ph.height || '') + ' · ' + esc(fmtBytes(ph.size || 0)) + (ph.azimuth != null ? ' · 指南针方位角 ' + esc(ph.azimuth) + '°' : '') + '</p>' +
@@ -1087,7 +1141,7 @@ function buildReportHtml(){
     '<h2>五、现场勘验关键点（' + keyPoints.length + ' 条）</h2>' + (keyPoints.length ? '<table><thead><tr><th style="width:36px">序号</th><th style="width:76px">类别</th><th style="width:100px">位置 / 区域</th><th>关键点描述</th><th style="width:70px">语音</th></tr></thead><tbody>' + kpRows + '</tbody></table>' : '<p class="sub">暂无关键点记录。</p>') +
     '<h2>六、现场备注</h2>' + (m.notes ? '<div class="note">' + esc(m.notes) + '</div>' : '<p class="sub">无。</p>') +
     statsLine +
-    '<div class="foot">由「特控火调勘查通 · 安卓版 v' + esc((ST.info && ST.info.version) || '1.3.0') + '」生成 · ' + esc(APP_COPYRIGHT) + '</div></body></html>';
+    '<div class="foot">由「特控火调勘查通 · 安卓版 v' + esc((ST.info && ST.info.version) || '1.4.0') + '」生成 · ' + esc(APP_COPYRIGHT) + '</div></body></html>';
 }
 
 function exportHtml(p, m){
@@ -1660,10 +1714,11 @@ window.__tkBack = function(){
   return 'exit';
 };
 window.__tkPause = function(){
+  stopCompassPreview();
   if (ST.kpRecording) { ST.kpRecording = false; stopKpTimer(); try { api('recordStop', { discard: true }).catch(() => {}); } catch (e) {} }
   if (ST.curId && ST.dirty) { try { flushSave(); } catch (e) {} }
 };
-window.__tkResume = function(){ if (ST.view === 'lan' || ST.view === 'home') refreshLan(false); };
+window.__tkResume = function(){ syncPhotoCompass(); if (ST.view === 'lan' || ST.view === 'home') refreshLan(false); };
 window.addEventListener('pagehide', () => { if (ST.curId && ST.dirty) { try { flushSave(); } catch (e) {} } });
 
 /* ------------------------------ 启动 ------------------------------ */
