@@ -38,6 +38,7 @@ jobs:
           curl -fsSL --retry 3 -o build-jvm/json.jar https://repo1.maven.org/maven2/org/json/json/20240303/json-20240303.jar
           javac -encoding UTF-8 -cp build-jvm/json.jar -d build-jvm \
             android/app/src/main/java/com/ichq1069/tekongfire/ProjectModel.java \
+            android/app/src/main/java/com/ichq1069/tekongfire/CompassMath.java \
             android/app/src/main/java/com/ichq1069/tekongfire/ShareStore.java \
             android/app/src/main/java/com/ichq1069/tekongfire/LanShareService.java \
             tools/jvmtest/ProtocolTest.java
@@ -84,7 +85,7 @@ jobs:
           set -e
           APK=$(ls android/app/build/outputs/apk/release/*.apk | head -1)
           mkdir -p dist-apk
-          cp "$APK" "dist-apk/特控火调勘查通_安卓版_v1.4.0.apk"
+          cp "$APK" "dist-apk/特控火调勘查通_安卓版_v1.4.1.apk"
           cd dist-apk
           sha256sum *.apk | tee sha256.txt
           ls -l

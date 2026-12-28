@@ -71,11 +71,6 @@ public class AppApi {
     private long recStartedAt = 0L;
     private boolean recActive = false;
 
-    /** 与电脑端素材库「拍摄方向」完全一致的 8 个水平方位（按相机朝向自北顺时针）。 */
-    private static final String[] CAM_DIR8 = {
-            "由南向北", "由西南向东北", "由西向东", "由西北向东南",
-            "由北向南", "由东北向西南", "由东向西", "由东南向西北"
-    };
     private SensorManager sensorMgr;
     private SensorEventListener azListener;
     private volatile float camHeading = Float.NaN; // 相机水平朝向 0..360（自北顺时针），NaN=未知
@@ -1035,13 +1030,13 @@ public class AppApi {
                 public void onAccuracyChanged(Sensor sensor, int accuracy) {}
             };
             if (rot != null) {
-                sensorMgr.registerListener(azListener, rot, SensorManager.SENSOR_DELAY_UI);
+                sensorMgr.registerListener(azListener, rot, SensorManager.SENSOR_DELAY_GAME);
             } else {
                 Sensor acc = sensorMgr.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
                 Sensor mag = sensorMgr.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD);
                 if (acc != null && mag != null) {
-                    sensorMgr.registerListener(azListener, acc, SensorManager.SENSOR_DELAY_UI);
-                    sensorMgr.registerListener(azListener, mag, SensorManager.SENSOR_DELAY_UI);
+                    sensorMgr.registerListener(azListener, acc, SensorManager.SENSOR_DELAY_GAME);
+                    sensorMgr.registerListener(azListener, mag, SensorManager.SENSOR_DELAY_GAME);
                 } else {
                     azListener = null;
                 }
@@ -1056,35 +1051,21 @@ public class AppApi {
         azListener = null;
     }
 
-    /**
-     * 由旋转矩阵求后置相机指向：设备 +Z（屏幕法线）指向用户，相机方向为 -Z；
-     * 世界坐标 X 东、Y 北、Z 上，故相机方向 = (-R[2], -R[5], -R[8])。
-     */
+    /** 由旋转矩阵求手机水平朝向（CompassMath：相机 -Z 轴水平投影；近垂直俯仰时用手机顶部 +Y 轴朝向）。 */
     private void updateCameraDir(float[] rm) {
-        if (rm == null || rm.length < 9) return;
-        float cx = -rm[2], cy = -rm[5], cz = -rm[8];
-        camTiltZ = cz;
-        if (Math.abs(cz) > 0.72f) { camHeading = Float.NaN; return; } // 俯拍 / 仰拍：无水平方位
-        double deg = Math.toDegrees(Math.atan2(cx, cy));
-        if (deg < 0) deg += 360.0;
-        camHeading = (float) deg;
+        float[] hd = CompassMath.headingFromMatrix(rm);
+        camHeading = hd[0];
+        camTiltZ = hd[1];
     }
 
-    /** 方位角 + 倾角 → 电脑端素材库「拍摄方向」同款文案；无法判断时返回 null。 */
+    /** 方位角 → 电脑端素材库「拍摄方向」同款文案；无法判断时返回 null。 */
     private static String directionFromCamera(float heading, float tiltZ) {
-        if (!Float.isNaN(heading)) {
-            double h = ((heading % 360.0) + 360.0) % 360.0;
-            int idx = (int) Math.floor((h + 22.5) / 45.0) % 8;
-            return CAM_DIR8[idx];
-        }
-        if (tiltZ <= -0.72f) return "由上至下";
-        if (tiltZ >= 0.72f) return "由下至上";
-        return null;
+        return CompassMath.directionFromHeading(heading);
     }
 
     /** 照片页「方向预览」：采样当前手机朝向，返回 direction（与素材库同款 10 选项）与 azimuth。 */
     private JSONObject compassNow() {
-        float[] r = sampleDirectionOnce(900);
+        float[] r = sampleDirectionOnce(600);
         if (r == null) return err("当前设备没有可用的方向传感器，请拍照后手动选择拍摄方位");
         JSONObject o = new JSONObject();
         try {
@@ -1130,15 +1111,9 @@ public class AppApi {
                             }
                             if (!(has[0] && has[1]) || !SensorManager.getRotationMatrix(rm, null, aVals, mVals)) return;
                         }
-                        float cx = -rm[2], cy = -rm[5], cz = -rm[8];
-                        out[1] = cz;
-                        if (Math.abs(cz) > 0.72f) {
-                            out[0] = Float.NaN;
-                        } else {
-                            double deg = Math.toDegrees(Math.atan2(cx, cy));
-                            if (deg < 0) deg += 360.0;
-                            out[0] = (float) deg;
-                        }
+                        float[] hd = CompassMath.headingFromMatrix(rm);
+                        out[0] = hd[0];
+                        out[1] = hd[1];
                         synchronized (lock) { got[0] = true; lock.notifyAll(); }
                     } catch (Exception ignore) {}
                 }
@@ -1146,10 +1121,10 @@ public class AppApi {
                 public void onAccuracyChanged(Sensor sensor, int accuracy) {}
             };
             if (useRot) {
-                mgr.registerListener(l, rot, SensorManager.SENSOR_DELAY_UI);
+                mgr.registerListener(l, rot, SensorManager.SENSOR_DELAY_GAME);
             } else {
-                mgr.registerListener(l, acc, SensorManager.SENSOR_DELAY_UI);
-                mgr.registerListener(l, mag, SensorManager.SENSOR_DELAY_UI);
+                mgr.registerListener(l, acc, SensorManager.SENSOR_DELAY_GAME);
+                mgr.registerListener(l, mag, SensorManager.SENSOR_DELAY_GAME);
             }
             try {
                 long deadline = System.currentTimeMillis() + Math.max(100L, timeoutMs);
@@ -1160,7 +1135,7 @@ public class AppApi {
                         lock.wait(rem);
                     }
                     if (got[0]) {
-                        long extraEnd = System.currentTimeMillis() + Math.min(180L, Math.max(0L, deadline - System.currentTimeMillis()));
+                        long extraEnd = System.currentTimeMillis() + Math.min(120L, Math.max(0L, deadline - System.currentTimeMillis()));
                         while (System.currentTimeMillis() < extraEnd) {
                             long r2 = extraEnd - System.currentTimeMillis();
                             if (r2 > 0) lock.wait(r2);

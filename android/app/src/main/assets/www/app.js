@@ -551,7 +551,7 @@ function syncPhotoCompass(){
   if (ST.compassTimer) return;
   ST.compassSeq = (ST.compassSeq || 0) + 1;
   compassTick();
-  ST.compassTimer = setInterval(compassTick, 1200);
+  ST.compassTimer = setInterval(compassTick, 650);
 }
 async function compassTick(){
   if (compassBusy) return;
@@ -567,7 +567,7 @@ async function compassTick(){
       if (d) d.textContent = r.direction;
       if (g) g.textContent = r.azimuth != null ? ('约 ' + r.azimuth + '°') : '';
       if (dl) dl.style.transform = 'rotate(' + (r.azimuth != null ? r.azimuth : 0) + 'deg)';
-      el.title = '手机方向传感器实时预览（拍照时自动记录该方位）';
+      el.title = '手机旋转矢量传感器（陀螺仪 + 加速度计 + 地磁）实时预览，拍照时自动记录该方位';
     } else if (r && r.ok) {
       el.classList.add('off');
       if (d) d.textContent = '水平朝向检测中…';
@@ -597,12 +597,12 @@ function photosHtml(photos){
     '<span class="photo-count">' + esc(fmtBytes(ph.size || 0)) + '</span>' + (ph.caption ? '<span class="photo-cap">' + esc(ph.caption) + '</span>' : '') + '</div>').join('') + '</div>'
     : '<div class="empty small"><div class="empty-ico">📷</div><div class="empty-title">还没有现场照片</div><div class="empty-sub">拍摄或从相册选择照片，自动压缩后保存到项目，可随项目回传电脑端。</div></div>';
   return '<div class="photo-actions"><button type="button" class="btn primary" data-act="add-photo" data-source="camera">📷 拍照</button><button type="button" class="btn" data-act="add-photo" data-source="gallery">🖼 从相册选择</button></div>' +
-    '<div id="photoCompass" class="photo-compass off" title="手机方向传感器实时预览">' +
+    '<div id="photoCompass" class="photo-compass off" title="陀螺仪 + 加速度计 + 地磁实时方向预览">' +
       '<span class="pc-arrow" id="pcDial">↑</span>' +
       '<span class="pc-text">当前方向：<b id="pcDir">检测中…</b> <small id="pcDeg"></small></span>' +
       '<span class="pc-tip">拍照自动记录</span>' +
     '</div>' +
-    grid + '<p class="hint">照片压缩为 JPEG（最长边 1600 像素）存入项目，随 .fsp 项目文件与局域网共享传递；「拍照」调用系统原生相机，并按手机方向传感器自动记录拍摄方位（与电脑端素材库的拍摄方向同一组选项，可点照片修改），原始照片同时存入手机相册「特控火调勘查通」；导入电脑端后照片与方位直接载入素材库。</p>';
+    grid + '<p class="hint">照片压缩为 JPEG（最长边 1600 像素）存入项目，随 .fsp 项目文件与局域网共享传递；「拍照」调用系统原生相机，并按手机旋转矢量传感器（陀螺仪 + 加速度计 + 地磁）计算朝向自动记录拍摄方位（与电脑端素材库的拍摄方向同一组选项，可点照片修改；俯拍 / 仰拍可在照片里手动选「由上至下 / 由下至上」），原始照片同时存入手机相册「特控火调勘查通」；导入电脑端后照片与方位直接载入素材库。</p>';
 }
 async function addPhotoFlow(source){
   try {
@@ -629,7 +629,7 @@ function openPhotoModal(id, opts){
     field('拍摄方位', '<select id="phDirection" class="input">' + photoDirOptions(ph.direction) + '</select>') +
     field('照片说明', '<input id="phCaption" class="input" value="' + esc(ph.caption || '') + '" placeholder="拍摄位置 / 内容说明">') +
     '<p class="hint">' + esc(fmtDateTime(ph.addedAt)) + ' · ' + esc(ph.width || '') + '×' + esc(ph.height || '') + ' · ' + esc(fmtBytes(ph.size || 0)) + (ph.azimuth != null ? ' · 指南针方位角 ' + esc(ph.azimuth) + '°' : '') + '</p>' +
-    '<p class="hint">拍摄方位与电脑端「素材库 → 拍摄方向」为同一组 10 个选项：拍照时已按手机朝向自动预填，可在此手动调整；导入电脑端后自动在素材库显示。</p></div>' +
+    '<p class="hint">拍摄方位与电脑端「素材库 → 拍摄方向」为同一组 10 个选项：水平方位由手机陀螺仪 + 加速度计 + 地磁实时计算并预填（立拿用相机朝向，平放用手机顶部朝向），俯拍 / 仰拍可在下拉手动选「由上至下 / 由下至上」；导入电脑端后自动在素材库显示。</p></div>' +
     '<div class="modal-foot"><button type="button" class="btn danger-ghost" data-act="photo-delete">删除</button><button type="button" class="btn" data-act="modal-close">关闭</button><button type="button" class="btn primary" data-act="photo-save">保存</button></div>', { focus: false });
 }
 async function savePhotoCaption(){
@@ -1141,7 +1141,7 @@ function buildReportHtml(){
     '<h2>五、现场勘验关键点（' + keyPoints.length + ' 条）</h2>' + (keyPoints.length ? '<table><thead><tr><th style="width:36px">序号</th><th style="width:76px">类别</th><th style="width:100px">位置 / 区域</th><th>关键点描述</th><th style="width:70px">语音</th></tr></thead><tbody>' + kpRows + '</tbody></table>' : '<p class="sub">暂无关键点记录。</p>') +
     '<h2>六、现场备注</h2>' + (m.notes ? '<div class="note">' + esc(m.notes) + '</div>' : '<p class="sub">无。</p>') +
     statsLine +
-    '<div class="foot">由「特控火调勘查通 · 安卓版 v' + esc((ST.info && ST.info.version) || '1.4.0') + '」生成 · ' + esc(APP_COPYRIGHT) + '</div></body></html>';
+    '<div class="foot">由「特控火调勘查通 · 安卓版 v' + esc((ST.info && ST.info.version) || '1.4.1') + '」生成 · ' + esc(APP_COPYRIGHT) + '</div></body></html>';
 }
 
 function exportHtml(p, m){

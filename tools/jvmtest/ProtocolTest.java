@@ -1,3 +1,4 @@
+import com.ichq1069.tekongfire.CompassMath;
 import com.ichq1069.tekongfire.LanShareService;
 import com.ichq1069.tekongfire.ShareStore;
 import org.json.JSONArray;
@@ -164,7 +165,34 @@ public class ProtocolTest {
         return bo.toByteArray();
     }
 
+    static void testCompass() {
+        float[] r = CompassMath.headingFromMatrix(new float[]{1, 0, 0, 0, 0, -1, 0, 1, 0});
+        eq(CompassMath.directionFromHeading(r[0]), "由南向北", "compass upright north");
+        r = CompassMath.headingFromMatrix(new float[]{0, 0, -1, -1, 0, 0, 0, 1, 0});
+        eq(CompassMath.directionFromHeading(r[0]), "由西向东", "compass upright east");
+        r = CompassMath.headingFromMatrix(new float[]{0.7071f, 0, -0.7071f, -0.7071f, 0, -0.7071f, 0, 1, 0});
+        eq(CompassMath.directionFromHeading(r[0]), "由西南向东北", "compass upright NE");
+        r = CompassMath.headingFromMatrix(new float[]{1, 0, 0, 0, 0.766f, -0.643f, 0, 0.643f, 0.766f});
+        ok(Math.abs(r[0]) < 1.5f, "compass tilt 50 down keeps north heading (" + r[0] + ")");
+        eq(CompassMath.directionFromHeading(r[0]), "由南向北", "compass tilt 50 down direction");
+        ok(r[1] < -0.7f, "compass tilt 50 camZ negative (" + r[1] + ")");
+        r = CompassMath.headingFromMatrix(new float[]{1, 0, 0, 0, 1, 0, 0, 0, 1});
+        eq(CompassMath.directionFromHeading(r[0]), "由南向北", "compass flat top north");
+        r = CompassMath.headingFromMatrix(new float[]{0, 1, 0, -1, 0, 0, 0, 0, 1});
+        eq(CompassMath.directionFromHeading(r[0]), "由西向东", "compass flat top east");
+        r = CompassMath.headingFromMatrix(new float[]{-1, 0, 0, 0, -1, 0, 0, 0, 1});
+        eq(CompassMath.directionFromHeading(r[0]), "由北向南", "compass flat top south");
+        r = CompassMath.headingFromMatrix(new float[]{1, 0, 0, 0, 0.9848f, -0.1736f, 0, 0.1736f, 0.9848f});
+        eq(CompassMath.directionFromHeading(r[0]), "由南向北", "compass tilt 80 down uses top-edge heading");
+        eq(CompassMath.directionFromHeading(270f), "由东向西", "compass 270 W");
+        eq(CompassMath.directionFromHeading(315f), "由东南向西北", "compass 315 NW");
+        eq(CompassMath.directionFromHeading(359f), "由南向北", "compass 359 N");
+        eq(CompassMath.directionFromHeading(23f), "由西南向东北", "compass 23 boundary NE");
+        ok(CompassMath.directionFromHeading(Float.NaN) == null, "compass NaN -> null");
+    }
+
     public static void main(String[] args) throws Exception {
+        testCompass();
         MemStore store = new MemStore();
         String baseJson = "{\"projectName\":\"测试项目\",\"pages\":{\"plan\":{\"objects\":[]},\"map\":{\"objects\":[]}}}";
         store.add("p_abc123", "测试项目", baseJson, true, 1);
