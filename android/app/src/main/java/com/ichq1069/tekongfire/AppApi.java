@@ -16,6 +16,7 @@ import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
 import android.media.ExifInterface;
+import android.media.MediaMetadataRetriever;
 import android.media.MediaRecorder;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
@@ -57,9 +58,12 @@ public class AppApi {
     private static final int REQ_IMPORT_FILE = 2003;
     private static final int REQ_SAVE_FILE = 2004;
     private static final int REQ_SPEECH = 2005;
+    private static final int REQ_VIDEO_CAPTURE = 2006;
+    private static final int REQ_PICK_VIDEO = 2007;
     private static final int REQ_AUDIO_PERM = 2010;
     private static final int REQ_STORAGE_PERM = 2011;
     private static final String WECHAT_PKG = "com.tencent.mm";
+    private static final int MAX_VIDEO_BYTES = 20 * 1024 * 1024;
 
     private final MainActivity activity;
     private final SqliteStore store;
@@ -86,6 +90,7 @@ public class AppApi {
         String filename;
         byte[] data;
         String cameraPath;
+        String videoPath;
     }
     private Pending pending;
 
@@ -164,6 +169,7 @@ public class AppApi {
                 case "settingsGet": return settingsGet();
                 case "settingsSet": return settingsSet(args);
                 case "pickPhoto": return pickPhoto(args);
+                case "pickVideo": return pickVideo(args);
                 case "compassNow": return compassNow();
                 case "importProjectFile": return importProjectFile();
                 case "saveFile": return saveFile(args);
@@ -481,6 +487,41 @@ public class AppApi {
         return out;
     }
 
+    private JSONObject pickVideo(JSONObject args) {
+        String source = args.optString("source", "gallery");
+        boolean camera = "camera".equals(source);
+        if (camera) {
+            try {
+                Intent probe = new Intent(MediaStore.ACTION_VIDEO_CAPTURE);
+                if (probe.resolveActivity(activity.getPackageManager()) == null) {
+                    return err("当前手机没有可用的系统相机应用，请改用「从相册选择视频」");
+                }
+            } catch (Exception ignore) {}
+        }
+        CompletableFuture<JSONObject> fut = begin(camera ? "video_capture" : "video_gallery");
+        if (camera) {
+            File dir = new File(activity.getCacheDir(), "vid");
+            if (!dir.exists()) dir.mkdirs();
+            File f = new File(dir, "cap_" + System.currentTimeMillis() + ".mp4");
+            synchronized (this) { pending.videoPath = f.getAbsolutePath(); }
+            Uri uri = FileProvider.getUriForFile(activity, activity.getPackageName() + ".fileprovider", f);
+            Intent it = new Intent(MediaStore.ACTION_VIDEO_CAPTURE);
+            it.putExtra(MediaStore.EXTRA_OUTPUT, uri);
+            it.putExtra(MediaStore.EXTRA_VIDEO_QUALITY, 1);
+            it.putExtra(MediaStore.EXTRA_DURATION_LIMIT, 30);
+            it.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            it.setClipData(ClipData.newRawUri("output", uri));
+            launch(it, REQ_VIDEO_CAPTURE);
+        } else {
+            Intent it = new Intent(Intent.ACTION_GET_CONTENT);
+            it.setType("video/*");
+            it.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, false);
+            it.addCategory(Intent.CATEGORY_OPENABLE);
+            launch(Intent.createChooser(it, "选择现场视频"), REQ_PICK_VIDEO);
+        }
+        return waitFuture(fut);
+    }
+
     private JSONObject importProjectFile() {
         CompletableFuture<JSONObject> fut = begin("import");
         Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT);
@@ -709,6 +750,60 @@ public class AppApi {
                 } else {
                     res.put("ok", false).put("cancelled", true);
                 }
+            } else if (requestCode == REQ_VIDEO_CAPTURE) {
+                if (resultCode == Activity.RESULT_OK && p.videoPath != null) {
+                    File f = new File(p.videoPath);
+                    try {
+                        if (!f.exists() || f.length() == 0) {
+                            res = err("未获取到视频（相机可能被取消）");
+                        } else {
+                            JSONObject vd = makeVideoFromFile(f, "现场视频_" + System.currentTimeMillis() + ".mp4", "video/mp4");
+                            JSONArray arr = new JSONArray();
+                            if (vd != null) arr.put(vd);
+                            if (arr.length() == 0) res = err("视频读取失败");
+                            else res.put("ok", true).put("videos", arr);
+                        }
+                    } catch (Exception e) {
+                        res = err(e.getMessage() == null ? "视频读取失败" : e.getMessage());
+                    } finally {
+                        try { f.delete(); } catch (Exception ignore) {}
+                    }
+                } else {
+                    try { if (p.videoPath != null) new File(p.videoPath).delete(); } catch (Exception ignore) {}
+                    res.put("ok", false).put("cancelled", true);
+                }
+            } else if (requestCode == REQ_PICK_VIDEO) {
+                if (resultCode == Activity.RESULT_OK && data != null && data.getData() != null) {
+                    Uri u = data.getData();
+                    File tmp = new File(activity.getCacheDir(), "pickvid_" + System.currentTimeMillis() + ".tmp");
+                    try {
+                        byte[] raw = readUri(u, MAX_VIDEO_BYTES, "视频超过 20MB 上限，请缩短时长或重选较小的视频");
+                        try (FileOutputStream fo = new FileOutputStream(tmp)) { fo.write(raw); }
+                        String mime0 = "";
+                        try { mime0 = activity.getContentResolver().getType(u); } catch (Exception ignore) {}
+                        if (mime0 == null) mime0 = "";
+                        String nm = displayName(u);
+                        String ext = videoExtForName(nm);
+                        String mime = videoMimeForExt(ext);
+                        if (ext.isEmpty()) {
+                            ext = videoExtForMime(mime0);
+                            if (ext.isEmpty()) throw new Exception("仅支持 mp4 / mov / webm / 3gp / mkv 视频");
+                            mime = videoMimeForExt(ext);
+                            nm = nm + ext;
+                        }
+                        JSONObject vd = makeVideoFromFile(tmp, nm, mime);
+                        JSONArray arr = new JSONArray();
+                        if (vd != null) arr.put(vd);
+                        if (arr.length() == 0) res.put("ok", false).put("error", "视频读取失败");
+                        else res.put("ok", true).put("videos", arr);
+                    } catch (Exception e) {
+                        res.put("ok", false).put("error", e.getMessage() == null ? "视频读取失败" : e.getMessage());
+                    } finally {
+                        try { tmp.delete(); } catch (Exception ignore) {}
+                    }
+                } else {
+                    res.put("ok", false).put("cancelled", true);
+                }
             } else if (requestCode == REQ_SPEECH) {
                 if (resultCode == Activity.RESULT_OK && data != null) {
                     ArrayList<String> texts = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
@@ -896,7 +991,7 @@ public class AppApi {
         return s == null ? "项目.fsp" : s;
     }
 
-    private static byte[] readUri(InputStream is, int max) throws Exception {
+    private static byte[] readUri(InputStream is, int max, String overMsg) throws Exception {
         if (is == null) return new byte[0];
         try {
             ByteArrayOutputStream bo = new ByteArrayOutputStream();
@@ -904,7 +999,7 @@ public class AppApi {
             int n;
             while ((n = is.read(buf)) != -1) {
                 bo.write(buf, 0, n);
-                if (bo.size() > max) throw new Exception("文件超过 64MB 限制");
+                if (bo.size() > max) throw new Exception(overMsg == null ? "文件超过大小限制" : overMsg);
             }
             return bo.toByteArray();
         } finally {
@@ -912,8 +1007,16 @@ public class AppApi {
         }
     }
 
+    private static byte[] readUri(InputStream is, int max) throws Exception {
+        return readUri(is, max, "文件超过 64MB 限制");
+    }
+
     private byte[] readUri(Uri uri, int max) throws Exception {
         return readUri(activity.getContentResolver().openInputStream(uri), max);
+    }
+
+    private byte[] readUri(Uri uri, int max, String overMsg) throws Exception {
+        return readUri(activity.getContentResolver().openInputStream(uri), max, overMsg);
     }
 
     private JSONObject compressUri(Uri uri) throws Exception {
@@ -988,6 +1091,97 @@ public class AppApi {
         ph.put("thumb", "data:image/jpeg;base64," + Base64.encodeToString(tbo.toByteArray(), Base64.NO_WRAP));
         bmp.recycle();
         return ph;
+    }
+
+    private static String videoExtForName(String name) {
+        String s = (name == null ? "" : name).toLowerCase(Locale.ROOT);
+        for (String e : new String[]{".mp4", ".mov", ".webm", ".3gp", ".mkv"}) {
+            if (s.endsWith(e)) return e;
+        }
+        return "";
+    }
+
+    private static String videoExtForMime(String mime) {
+        String m = (mime == null ? "" : mime).toLowerCase(Locale.ROOT).trim();
+        if (m.equals("video/mp4")) return ".mp4";
+        if (m.equals("video/quicktime")) return ".mov";
+        if (m.equals("video/webm")) return ".webm";
+        if (m.equals("video/3gpp")) return ".3gp";
+        if (m.equals("video/x-matroska")) return ".mkv";
+        return "";
+    }
+
+    private static String videoMimeForExt(String ext) {
+        if (".mov".equals(ext)) return "video/quicktime";
+        if (".webm".equals(ext)) return "video/webm";
+        if (".3gp".equals(ext)) return "video/3gpp";
+        if (".mkv".equals(ext)) return "video/x-matroska";
+        return "video/mp4";
+    }
+
+    /** 把相机 / 相册选到的视频文件转成 appMeta.mobile.videos 条目（dataUrl 内嵌，≤20MB）。 */
+    private JSONObject makeVideoFromFile(File f, String name, String mime) throws Exception {
+        if (f == null || !f.exists()) throw new Exception("视频文件不存在");
+        long size = f.length();
+        if (size <= 0) throw new Exception("视频文件为空");
+        if (size > MAX_VIDEO_BYTES) throw new Exception("视频超过 20MB 上限，请缩短时长或重选较小的视频");
+        byte[] data = new byte[(int) size];
+        try (FileInputStream fi = new FileInputStream(f)) {
+            int off = 0;
+            while (off < data.length) {
+                int n = fi.read(data, off, data.length - off);
+                if (n < 0) break;
+                off += n;
+            }
+            if (off < data.length) throw new Exception("视频读取不完整");
+        }
+        long durMs = 0;
+        int width = 0, height = 0;
+        String thumbB64 = "";
+        try {
+            MediaMetadataRetriever mmr = new MediaMetadataRetriever();
+            try {
+                mmr.setDataSource(f.getAbsolutePath());
+                String d = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
+                if (d != null) { try { durMs = Long.parseLong(d.trim()); } catch (Exception ignore) {} }
+                String w = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH);
+                String h = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT);
+                String rot = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION);
+                try { width = Integer.parseInt(w); } catch (Exception ignore) {}
+                try { height = Integer.parseInt(h); } catch (Exception ignore) {}
+                if (rot != null && (rot.trim().equals("90") || rot.trim().equals("270"))) { int t = width; width = height; height = t; }
+                Bitmap fr = null;
+                try { fr = mmr.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC); } catch (Exception ignore) {}
+                if (fr != null) {
+                    int fw = fr.getWidth(), fh = fr.getHeight();
+                    if (fw > 0 && fh > 0) {
+                        float sc = Math.min(1f, 320f / Math.max(fw, fh));
+                        int tw = Math.max(1, Math.round(fw * sc)), th = Math.max(1, Math.round(fh * sc));
+                        Bitmap tb = (sc < 1f) ? Bitmap.createScaledBitmap(fr, tw, th, true) : fr;
+                        ByteArrayOutputStream tbo = new ByteArrayOutputStream();
+                        tb.compress(Bitmap.CompressFormat.JPEG, 70, tbo);
+                        if (tb != fr) tb.recycle();
+                        thumbB64 = Base64.encodeToString(tbo.toByteArray(), Base64.NO_WRAP);
+                    }
+                    fr.recycle();
+                }
+            } finally {
+                try { mmr.release(); } catch (Exception ignore) {}
+            }
+        } catch (Exception ignore) {}
+        JSONObject vd = new JSONObject();
+        vd.put("id", ProjectModel.newId("vd"));
+        vd.put("name", name);
+        vd.put("mime", mime);
+        vd.put("size", data.length);
+        vd.put("durMs", durMs);
+        vd.put("width", width);
+        vd.put("height", height);
+        vd.put("addedAt", System.currentTimeMillis());
+        vd.put("caption", "");
+        vd.put("dataUrl", "data:" + mime + ";base64," + Base64.encodeToString(data, Base64.NO_WRAP));
+        if (!thumbB64.isEmpty()) vd.put("thumb", "data:image/jpeg;base64," + thumbB64);
+        return vd;
     }
 
     /* ============================== 相机拍摄方位（指南针） ============================== */

@@ -17,8 +17,8 @@ import java.util.Map;
  */
 public final class ProjectModel {
     public static final String APP_NAME = "特控火调勘查通";
-    public static final String ANDROID_VERSION = "1.4.1";
-    public static final String VERSION_DISPLAY = "Version: v1.4.1-ANDROID";
+    public static final String ANDROID_VERSION = "1.5.0";
+    public static final String VERSION_DISPLAY = "Version: v1.5.0-ANDROID";
     public static final String APP_AUTHOR = "刘灿";
     public static final String APP_COPYRIGHT = "© 2026 Teko（特控）版权所有  作者：刘灿";
 
@@ -170,6 +170,7 @@ public final class ProjectModel {
             mobile.put("investigator", info != null ? info.optString("investigator", "") : "");
             mobile.put("notes", info != null ? info.optString("notes", "") : "");
             mobile.put("photos", new JSONArray());
+            mobile.put("videos", new JSONArray());
             mobile.put("createdAt", now());
             mobile.put("updatedAt", now());
 
@@ -300,6 +301,8 @@ public final class ProjectModel {
                             }
                             mobileOut.put("photoThumbs", thumbs);
                         }
+                        JSONArray vids = mob.optJSONArray("videos");
+                        if (vids != null) mobileOut.put("videoCount", vids.length());
                     }
                 }
             } catch (Exception e) {

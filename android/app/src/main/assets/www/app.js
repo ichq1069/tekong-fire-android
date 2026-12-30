@@ -72,6 +72,7 @@ function openModal(html, opts){
   }
 }
 function closeModal(result){
+  revokeVideoBlob();
   if (ST.kpRecording) {
     ST.kpRecording = false; stopKpTimer();
     try { api('recordStop', { discard: true }).catch(() => {}); } catch (e) {}
@@ -122,7 +123,7 @@ function conflictDialog(res){
 
 /* ------------------------------ 项目 JSON 辅助 ------------------------------ */
 function ensureMobile(p){
-  if (!p) return { unit: '', address: '', fireTime: '', investigator: '', notes: '', photos: [], sketches: [], keyPoints: [] };
+  if (!p) return { unit: '', address: '', fireTime: '', investigator: '', notes: '', photos: [], sketches: [], keyPoints: [], videos: [] };
   p.appMeta = (p.appMeta && typeof p.appMeta === 'object') ? p.appMeta : {};
   let m = p.appMeta.mobile;
   if (!m || typeof m !== 'object') m = p.appMeta.mobile = {};
@@ -130,6 +131,7 @@ function ensureMobile(p){
   if (!Array.isArray(m.photos)) m.photos = [];
   if (!Array.isArray(m.sketches)) m.sketches = [];
   if (!Array.isArray(m.keyPoints)) m.keyPoints = [];
+  if (!Array.isArray(m.videos)) m.videos = [];
   return m;
 }
 function getEvents(p){ const tl = p && p.timeline; return (tl && Array.isArray(tl.events)) ? tl.events.filter(e => e && typeof e === 'object') : []; }
@@ -340,8 +342,8 @@ function homeHtml(){
 /* ------------------------------ 项目页 ------------------------------ */
 function projectHtml(){
   const p = ST.proj || {}; const m = ensureMobile(p);
-  const events = getEvents(p); const photos = m.photos || []; const sketches = m.sketches || []; const keyPoints = m.keyPoints || [];
-  const tabs = [['overview', '概况'], ['draw', '图纸'], ['sketch', '草图' + (sketches.length ? ' ' + sketches.length : '')], ['keypoints', '关键点' + (keyPoints.length ? ' ' + keyPoints.length : '')], ['timeline', '时间线' + (events.length ? ' ' + events.length : '')], ['photos', '照片' + (photos.length ? ' ' + photos.length : '')], ['export', '导出']];
+  const events = getEvents(p); const photos = m.photos || []; const sketches = m.sketches || []; const keyPoints = m.keyPoints || []; const videos = m.videos || [];
+  const tabs = [['overview', '概况'], ['draw', '图纸'], ['sketch', '草图' + (sketches.length ? ' ' + sketches.length : '')], ['keypoints', '关键点' + (keyPoints.length ? ' ' + keyPoints.length : '')], ['timeline', '时间线' + (events.length ? ' ' + events.length : '')], ['photos', '照片' + (photos.length ? ' ' + photos.length : '')], ['videos', '视频' + (videos.length ? ' ' + videos.length : '')], ['export', '导出']];
   const tabHtml = '<div class="seg-tabs">' + tabs.map(([k, label]) => '<button type="button" class="' + (ST.tab === k ? 'active' : '') + '" data-act="tab" data-tab="' + k + '">' + label + '</button>').join('') + '</div>';
   let body = '';
   if (ST.tab === 'draw') body = drawHtml(p);
@@ -349,6 +351,7 @@ function projectHtml(){
   else if (ST.tab === 'keypoints') body = keyPointsHtml(m, keyPoints);
   else if (ST.tab === 'timeline') body = timelineHtml(events);
   else if (ST.tab === 'photos') body = photosHtml(photos);
+  else if (ST.tab === 'videos') body = videosHtml(videos);
   else if (ST.tab === 'export') body = exportHtml(p, m);
   else body = overviewHtml(p, m, events);
   return '<div class="page project">' +
@@ -365,6 +368,7 @@ function overviewHtml(p, m, events){
   chips.push('<span class="chip">图纸对象 ' + ((plan.objects || []).length) + ' / ' + ((map.objects || []).length) + '</span>');
   chips.push('<span class="chip">时间线 ' + events.length + ' 条</span>');
   chips.push('<span class="chip">照片 ' + ((m.photos || []).length) + ' 张</span>');
+  chips.push('<span class="chip">视频 ' + ((m.videos || []).length) + ' 段</span>');
   chips.push('<span class="chip">草图 ' + ((m.sketches || []).length) + ' 张</span>');
   chips.push('<span class="chip">关键点 ' + ((m.keyPoints || []).length) + ' 条</span>');
   const st = p.stats;
@@ -388,7 +392,7 @@ function overviewHtml(p, m, events){
     field('现场备注', '<textarea class="textarea" data-field="notes" rows="5" placeholder="现场情况、初步判断、待办事项…">' + esc(m.notes || '') + '</textarea>') +
     '</div>' +
     '<div class="card"><div class="card-title">项目内容概览</div><div class="chips">' + chips.join('') + '</div>' +
-    '<p class="hint">平面图 / 方位图绘制、损失统计表、询问与勘验笔录的编辑请在电脑端完成；本机可预览图纸，记录时间线、现场照片、现场草图（手绘 + 文字标注）与现场勘验关键点（文字 / 录音 / 语音转文字），修改会随项目回传到电脑端作为绘图与笔录的数据支撑。</p></div>' +
+    '<p class="hint">平面图 / 方位图绘制、损失统计表、询问与勘验笔录的编辑请在电脑端完成；本机可预览图纸，记录时间线、现场照片、现场视频、现场草图（手绘 + 文字标注）与现场勘验关键点（文字 / 录音 / 语音转文字），修改会随项目回传到电脑端作为绘图与笔录的数据支撑。</p></div>' +
     (src ? '<div class="card lan-source-card"><div class="card-title">局域网来源</div><div class="kv"><span>来源设备</span><b>' + esc(src.peerName || '') + '</b></div><div class="kv"><span>共享项目</span><b>' + esc(src.shareName || '') + '</b></div><div class="kv"><span>基准版本</span><b>第 ' + esc(src.rev || 0) + ' 版</b></div></div>' : '') +
     '<div class="danger-zone"><button type="button" class="btn danger-ghost" data-act="delete-project">删除该项目</button></div>';
 }
@@ -640,12 +644,88 @@ async function savePhotoCaption(){
   }
   closeModal(null); render(); await flushSave(true); toast('照片信息已保存');
 }
+
 async function deletePhotoFlow(){
   const id = ST.photoModalId; closeModal(null);
   const ok = await confirmBox('删除照片', '确定删除这张照片吗？此操作不可撤销。', '删除', '取消');
   if (!ok) return;
   const m = ensureMobile(ST.proj); m.photos = (m.photos || []).filter(x => x.id !== id);
   render(); await flushSave(true); toast('已删除照片');
+}
+
+/* ------------------------------ 现场视频 ------------------------------ */
+const MAX_VIDEO_BYTES = 20 * 1024 * 1024;
+const MAX_PROJECT_CHARS_FOR_VIDEO = 48 * 1024 * 1024;
+function videosHtml(videos){
+  const list = videos.length ? '<div class="video-list">' + videos.map(v =>
+    '<div class="video-card" data-act="view-video" data-id="' + esc(v.id) + '">' +
+      '<div class="video-thumb">' + (v.thumb ? '<img src="' + v.thumb + '" alt="">' : '<div class="video-thumb-ph">🎬</div>') + '<span class="video-play">▶</span>' +
+      (v.durMs ? '<span class="video-dur">' + esc(fmtDur(v.durMs)) + '</span>' : '') + '</div>' +
+      '<div class="video-main"><div class="video-name">' + esc(v.name || '现场视频') + '</div>' +
+      '<div class="video-sub">' + esc(fmtDateTime(v.addedAt)) + ' · ' + esc(fmtBytes(v.size || 0)) + (v.width && v.height ? (' · ' + esc(v.width) + '×' + esc(v.height)) : '') + '</div>' +
+      (v.caption ? '<div class="video-cap">' + esc(v.caption) + '</div>' : '') + '</div></div>').join('') + '</div>'
+    : '<div class="empty small"><div class="empty-ico">🎬</div><div class="empty-title">还没有现场视频</div><div class="empty-sub">拍摄或从相册选择短视频，保存在项目中并随 .fsp 回传电脑端。</div></div>';
+  return '<div class="photo-actions"><button type="button" class="btn primary" data-act="add-video" data-source="camera">🎬 拍摄视频</button><button type="button" class="btn" data-act="add-video" data-source="gallery">🎞 从相册选择视频</button></div>' +
+    list + '<p class="hint">视频保存在项目 appMeta.mobile.videos 中（mp4 / mov / webm / 3gp / mkv，单条 ≤ 20MB，建议 30 秒以内）；随 .fsp 与局域网共享回传电脑端后，导入时自动写入素材库并同步到「项目视频」，可直接用于视频分析与声音分析（声音分析需要视频带音轨）。视频只保存在项目里，不写入手机相册。</p>';
+}
+async function addVideoFlow(source){
+  try {
+    const r = await api('pickVideo', { source: source || 'gallery' });
+    if (!r || r.cancelled) return;
+    if (!r.ok) { toast('添加视频失败：' + ((r && r.error) || '未知错误'), true); return; }
+    const m = ensureMobile(ST.proj); m.videos = m.videos || [];
+    const added = r.videos || [];
+    if (!added.length) { toast('未获取到视频', true); return; }
+    added.forEach(v => m.videos.push(v));
+    if (JSON.stringify(ST.proj).length > MAX_PROJECT_CHARS_FOR_VIDEO) {
+      added.forEach(v => { const i = m.videos.indexOf(v); if (i >= 0) m.videos.splice(i, 1); });
+      render();
+      toast('项目体积将超过约 48MB（局域网 / 微信上限 64MB），请先删除部分照片或视频再添加', true);
+      return;
+    }
+    render(); await flushSave(true);
+    const v0 = added[0] || {};
+    toast('已添加现场视频' + (v0.durMs ? '（' + fmtDur(v0.durMs) + '，' + fmtBytes(v0.size || 0) + '）' : ''));
+    if (JSON.stringify(ST.proj).length > 42 * 1024 * 1024) toast('项目体积较大，局域网传输可能变慢，请控制照片与视频数量', true);
+    if ((source === 'camera') && added.length === 1 && added[0] && added[0].id) openVideoModal(added[0].id, { fresh: true });
+  } catch (e) { toast('添加视频失败：' + errText(e), true); }
+}
+function openVideoModal(id, opts){
+  opts = opts || {};
+  const videos = ensureMobile(ST.proj).videos || []; const v = videos.find(x => x.id === id); if (!v) return;
+  ST.videoModalId = id; modalResolve = null; revokeVideoBlob();
+  const freshTip = opts.fresh ? '<div class="photo-fresh-tip">拍摄完成。可填写视频说明，点「保存」或「关闭」返回。</div>' : '';
+  openModal(modalHead('现场视频') + '<div class="modal-body">' + freshTip +
+    '<div class="video-full"><video id="vdPlayer" controls playsinline preload="metadata"' + (v.thumb ? ' poster="' + v.thumb + '"' : '') + '></video></div>' +
+    field('视频说明', '<input id="vdCaption" class="input" value="' + esc(v.caption || '') + '" placeholder="拍摄位置 / 内容说明">') +
+    '<p class="hint">' + esc(v.name || '') + ' · ' + esc(fmtDateTime(v.addedAt)) + ' · ' + esc(fmtDur(v.durMs)) + ' · ' + esc(fmtBytes(v.size || 0)) + (v.width && v.height ? (' · ' + esc(v.width) + '×' + esc(v.height)) : '') + '</p></div>' +
+    '<div class="modal-foot"><button type="button" class="btn danger-ghost" data-act="video-delete">删除</button><button type="button" class="btn" data-act="modal-close">关闭</button><button type="button" class="btn primary" data-act="video-save">保存</button></div>', { focus: false });
+  const pv = $('vdPlayer');
+  if (pv && v.dataUrl) {
+    try {
+      fetch(v.dataUrl).then(r => r.blob()).then(b => {
+        if (!ST.modal || ST.videoModalId !== id) return;
+        ST.videoBlob = URL.createObjectURL(b);
+        pv.src = ST.videoBlob;
+      }).catch(() => { pv.src = v.dataUrl; });
+    } catch (e) { pv.src = v.dataUrl; }
+  }
+}
+function revokeVideoBlob(){
+  try { if (ST.videoBlob) URL.revokeObjectURL(ST.videoBlob); } catch (e) {}
+  ST.videoBlob = null;
+}
+async function saveVideoCaption(){
+  const id = ST.videoModalId; const videos = ensureMobile(ST.proj).videos || []; const v = videos.find(x => x.id === id);
+  if (v) v.caption = ($('vdCaption') && $('vdCaption').value || '').trim();
+  closeModal(null); render(); await flushSave(true); toast('视频信息已保存');
+}
+async function deleteVideoFlow(){
+  const id = ST.videoModalId; closeModal(null);
+  const ok = await confirmBox('删除视频', '确定删除这段视频吗？此操作不可撤销。', '删除', '取消');
+  if (!ok) return;
+  const m = ensureMobile(ST.proj); m.videos = (m.videos || []).filter(x => x.id !== id);
+  render(); await flushSave(true); toast('已删除视频');
 }
 
 /* ------------------------------ 现场草图（手绘 + 文字标注） ------------------------------ */
@@ -1114,7 +1194,7 @@ async function shareKpTxt(){
 /* ------------------------------ 导出 / 报告 ------------------------------ */
 function buildReportHtml(){
   const p = ST.proj || {}; const m = ensureMobile(p);
-  const evs = getEvents(p); const photos = m.photos || []; const sketches = m.sketches || []; const keyPoints = kpSorted(m);
+  const evs = getEvents(p); const photos = m.photos || []; const videos = m.videos || []; const sketches = m.sketches || []; const keyPoints = kpSorted(m);
   const rows = evs.map((ev, i) => '<tr><td>' + (i + 1) + '</td><td>' + esc(fmtTimeline(ev.time)) + '</td><td>' + esc(ev.content || '').replace(/\n/g, '<br>') + '</td><td>' + esc(ev.source || '') + '</td></tr>').join('');
   const photoHtml = photos.map(ph => {
     const cap = [ph.caption || ph.name || '', ph.direction ? ('拍摄方位：' + ph.direction) : ''].filter(Boolean).join(' · ');
@@ -1124,11 +1204,12 @@ function buildReportHtml(){
   try {
     sketchHtml = sketches.map(sk => '<figure><img src="' + sketchToDataUrl(sk, 1200, 900) + '" alt=""><figcaption>' + esc(sk.name || '现场草图') + ' · ' + esc(fmtDateTime(sk.updatedAt || sk.createdAt)) + '</figcaption></figure>').join('');
   } catch (e) { sketchHtml = ''; }
+  const videoRows = videos.map((v, i) => '<tr><td>' + (i + 1) + '</td><td>' + esc(v.name || ('现场视频_' + (i + 1))) + '</td><td>' + esc(fmtDur(v.durMs)) + '</td><td>' + esc(fmtBytes(v.size || 0)) + '</td><td>' + esc(fmtDateTime(v.addedAt)) + '</td><td>' + esc(v.caption || '') + '</td></tr>').join('');
   const kpRows = keyPoints.map((k, i) => '<tr><td>' + (i + 1) + '</td><td>' + esc(k.category || '其他') + '</td><td>' + esc(k.area || '') + '</td><td>' + esc(k.text || '').replace(/\n/g, '<br>') + '</td><td>' + (k.audio && k.audio.dataUrl ? ('有 · ' + esc(fmtDur(k.audio.durMs))) : '—') + '</td></tr>').join('');
   const st = p.stats; let statsLine = '';
   if (st && Array.isArray(st.households)) {
     let b = 0, e = 0; st.households.forEach(h => { b += ((h && h.buildings) || []).length; e += ((h && h.equipment) || []).length; });
-    if (st.households.length || b || e) statsLine = '<h2>七、关联统计</h2><p>损失统计表：' + st.households.length + ' 户，建构筑物 ' + b + ' 行，设备及其他财产 ' + e + ' 行（详细金额请在电脑端查看或导出）。</p>';
+    if (st.households.length || b || e) statsLine = '<h2>八、关联统计</h2><p>损失统计表：' + st.households.length + ' 户，建构筑物 ' + b + ' 行，设备及其他财产 ' + e + ' 行（详细金额请在电脑端查看或导出）。</p>';
   }
   return '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>' + esc(p.projectName || '现场记录报告') + '</title><style>body{font-family:"Microsoft YaHei","PingFang SC",sans-serif;color:#1c2430;line-height:1.6;max-width:900px;margin:0 auto;padding:28px}h1{color:#b32424;font-size:24px;margin:0 0 4px}h2{font-size:17px;border-left:4px solid #c62f2f;padding-left:8px;margin:26px 0 10px}.sub{color:#6b7480;font-size:13px}table{width:100%;border-collapse:collapse;font-size:13px}th,td{border:1px solid #d7dce3;padding:6px 8px;vertical-align:top;text-align:left}th{background:#f3f4f6}.info td:nth-child(1),.info td:nth-child(3){width:100px;background:#f8f9fb;font-weight:600}.photos,.sketches{display:grid;grid-template-columns:repeat(2,1fr);gap:14px}figure{margin:0;border:1px solid #e2e6ec;border-radius:6px;padding:8px;page-break-inside:avoid}figure img{width:100%;display:block}figcaption{font-size:12px;color:#555;margin-top:6px}.note{white-space:pre-wrap;border:1px solid #e2e6ec;border-radius:6px;padding:10px;background:#fafbfc}.foot{margin-top:32px;color:#8a93a0;font-size:12px;text-align:center}@media print{body{padding:0}}</style></head><body>' +
     '<h1>' + esc(p.projectName || '火灾现场记录报告') + '</h1><div class="sub">现场记录报告 · 生成时间 ' + esc(fmtDateTime(Date.now())) + '</div>' +
@@ -1137,11 +1218,12 @@ function buildReportHtml(){
     '<tr><td>起火地址</td><td colspan="3">' + esc(m.address || '') + '</td></tr></table>' +
     '<h2>二、火灾时间线（' + evs.length + ' 条）</h2>' + (evs.length ? '<table><thead><tr><th style="width:36px">序号</th><th style="width:110px">时间</th><th>内容</th><th style="width:100px">数据来源</th></tr></thead><tbody>' + rows + '</tbody></table>' : '<p class="sub">暂无时间线记录。</p>') +
     '<h2>三、现场照片（' + photos.length + ' 张）</h2>' + (photos.length ? '<div class="photos">' + photoHtml + '</div>' : '<p class="sub">暂无现场照片。</p>') +
-    '<h2>四、现场草图（' + sketches.length + ' 张）</h2>' + (sketches.length ? '<div class="sketches">' + sketchHtml + '</div>' : '<p class="sub">暂无现场草图。</p>') +
-    '<h2>五、现场勘验关键点（' + keyPoints.length + ' 条）</h2>' + (keyPoints.length ? '<table><thead><tr><th style="width:36px">序号</th><th style="width:76px">类别</th><th style="width:100px">位置 / 区域</th><th>关键点描述</th><th style="width:70px">语音</th></tr></thead><tbody>' + kpRows + '</tbody></table>' : '<p class="sub">暂无关键点记录。</p>') +
-    '<h2>六、现场备注</h2>' + (m.notes ? '<div class="note">' + esc(m.notes) + '</div>' : '<p class="sub">无。</p>') +
+    '<h2>四、现场视频（' + videos.length + ' 段）</h2>' + (videos.length ? '<table><thead><tr><th style="width:36px">序号</th><th>文件名</th><th style="width:70px">时长</th><th style="width:80px">大小</th><th style="width:130px">添加时间</th><th>说明</th></tr></thead><tbody>' + videoRows + '</tbody></table><p class="sub">视频本体保存在项目 .fsp 中，回传电脑端后可查看、分析与取证；本报告仅列清单。</p>' : '<p class="sub">暂无现场视频。</p>') +
+    '<h2>五、现场草图（' + sketches.length + ' 张）</h2>' + (sketches.length ? '<div class="sketches">' + sketchHtml + '</div>' : '<p class="sub">暂无现场草图。</p>') +
+    '<h2>六、现场勘验关键点（' + keyPoints.length + ' 条）</h2>' + (keyPoints.length ? '<table><thead><tr><th style="width:36px">序号</th><th style="width:76px">类别</th><th style="width:100px">位置 / 区域</th><th>关键点描述</th><th style="width:70px">语音</th></tr></thead><tbody>' + kpRows + '</tbody></table>' : '<p class="sub">暂无关键点记录。</p>') +
+    '<h2>七、现场备注</h2>' + (m.notes ? '<div class="note">' + esc(m.notes) + '</div>' : '<p class="sub">无。</p>') +
     statsLine +
-    '<div class="foot">由「特控火调勘查通 · 安卓版 v' + esc((ST.info && ST.info.version) || '1.4.1') + '」生成 · ' + esc(APP_COPYRIGHT) + '</div></body></html>';
+    '<div class="foot">由「特控火调勘查通 · 安卓版 v' + esc((ST.info && ST.info.version) || '1.5.0') + '」生成 · ' + esc(APP_COPYRIGHT) + '</div></body></html>';
 }
 
 function exportHtml(p, m){
@@ -1154,7 +1236,7 @@ function exportHtml(p, m){
       '<button type="button" class="btn block" data-act="save-phone" data-kind="fsp">导出项目文件 .fsp</button>' +
       '<button type="button" class="btn block" data-act="save-phone" data-kind="html">导出记录报告 .html</button>' +
       '<button type="button" class="btn block" data-act="save-phone" data-kind="png">导出' + pageName + ' PNG</button>' +
-    '</div><p class="hint">导出时由系统选择保存位置（如“下载”目录）。.fsp 含现场草图笔迹与关键点（文字及语音），可在电脑端「设置 → 导入项目文件」中打开；记录报告 HTML 附带草图图片与关键点表。</p></div>' +
+    '</div><p class="hint">导出时由系统选择保存位置（如“下载”目录）。.fsp 含现场草图笔迹、关键点（文字及语音）与现场视频，可在电脑端「设置 → 导入项目文件」中打开；电脑端会自动把照片 / 关键点语音 / 视频载入素材库，并把手机视频同步到「项目视频」；记录报告 HTML 附带草图图片、关键点表与现场视频清单。</p></div>' +
     '<div class="card"><div class="card-title">分享到微信</div>' +
       '<div class="btn-col">' +
         '<button type="button" class="btn block wechat" data-act="share-wechat" data-kind="fsp">分享项目文件 .fsp 到微信</button>' +
@@ -1603,6 +1685,10 @@ document.addEventListener('click', async e => {
       case 'view-photo': openPhotoModal(el.dataset.id); return;
       case 'photo-save': savePhotoCaption(); return;
       case 'photo-delete': await deletePhotoFlow(); return;
+      case 'add-video': await addVideoFlow(el.dataset.source); return;
+      case 'view-video': openVideoModal(el.dataset.id); return;
+      case 'video-save': saveVideoCaption(); return;
+      case 'video-delete': await deleteVideoFlow(); return;
       case 'sketch-new': await newSketchFlow(); return;
       case 'sketch-edit': openSketchEditor(el.dataset.id); return;
       case 'sketch-del': await deleteSketchFlow(el.dataset.id); return;
