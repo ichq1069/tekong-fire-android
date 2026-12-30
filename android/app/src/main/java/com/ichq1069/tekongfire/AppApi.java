@@ -60,6 +60,7 @@ public class AppApi {
     private static final int REQ_SPEECH = 2005;
     private static final int REQ_VIDEO_CAPTURE = 2006;
     private static final int REQ_PICK_VIDEO = 2007;
+    private static final int REQ_RECON_CAPTURE = 2008;
     private static final int REQ_AUDIO_PERM = 2010;
     private static final int REQ_STORAGE_PERM = 2011;
     private static final String WECHAT_PKG = "com.tencent.mm";
@@ -170,6 +171,9 @@ public class AppApi {
                 case "settingsSet": return settingsSet(args);
                 case "pickPhoto": return pickPhoto(args);
                 case "pickVideo": return pickVideo(args);
+                case "reconCapture": return reconCapture(args);
+                case "reconExport": return reconExport(args);
+                case "reconDiscard": return reconDiscard(args);
                 case "compassNow": return compassNow();
                 case "importProjectFile": return importProjectFile();
                 case "saveFile": return saveFile(args);
@@ -522,6 +526,66 @@ public class AppApi {
         return waitFuture(fut);
     }
 
+    private JSONObject reconCapture(JSONObject args) {
+        CompletableFuture<JSONObject> fut = begin("recon_capture");
+        Intent it = new Intent(activity, ReconCaptureActivity.class);
+        it.putExtra("sceneName", args.optString("sceneName", ""));
+        it.putExtra("operator", args.optString("operator", ""));
+        it.putExtra("notes", args.optString("notes", ""));
+        it.putExtra("projectName", args.optString("projectName", ""));
+        it.putExtra("projectId", args.optString("projectId", ""));
+        it.putExtra("scaleLengthMm", args.optDouble("scaleLengthMm", 0.0));
+        launch(it, REQ_RECON_CAPTURE);
+        return waitFuture(fut);
+    }
+
+    private JSONObject reconExport(JSONObject args) {
+        String cid = args.optString("captureId", "").trim();
+        if (cid.isEmpty() || cid.contains("..") || cid.contains("/") || cid.contains("\\")) return err("采集包标识无效");
+        File dir = new File(activity.getFilesDir(), "recon");
+        File f = new File(dir, cid + ".tkcap");
+        if (!f.isFile() || f.length() == 0) return err("采集包不存在，请重新采集");
+        if (f.length() > 180L * 1024L * 1024L) return err("采集包过大，无法通过系统保存对话框导出");
+        try {
+            byte[] data = new byte[(int) f.length()];
+            try (FileInputStream fi = new FileInputStream(f)) {
+                int off = 0;
+                while (off < data.length) { int n = fi.read(data, off, data.length - off); if (n < 0) break; off += n; }
+            }
+            CompletableFuture<JSONObject> fut = begin("recon_export");
+            synchronized (this) { pending.data = data; pending.filename = cid + ".tkcap"; }
+            Intent it = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+            it.addCategory(Intent.CATEGORY_OPENABLE);
+            it.setType("application/octet-stream");
+            it.putExtra(Intent.EXTRA_TITLE, cid + ".tkcap");
+            launch(it, REQ_SAVE_FILE);
+            return waitFuture(fut);
+        } catch (Exception e) {
+            return err("读取采集包失败：" + (e.getMessage() == null ? "未知错误" : e.getMessage()));
+        }
+    }
+
+    private JSONObject reconDiscard(JSONObject args) {
+        String cid = args.optString("captureId", "").trim();
+        if (cid.isEmpty() || cid.contains("..") || cid.contains("/") || cid.contains("\\")) return err("采集包标识无效");
+        try {
+            File dir = new File(activity.getFilesDir(), "recon");
+            File f = new File(dir, cid + ".tkcap");
+            if (f.isFile()) f.delete();
+            File d = new File(dir, cid);
+            if (d.isDirectory()) deleteRecursive(d);
+            JSONObject r = new JSONObject(); r.put("ok", true); return r;
+        } catch (Exception e) {
+            return err("删除失败：" + (e.getMessage() == null ? "未知错误" : e.getMessage()));
+        }
+    }
+
+    private static void deleteRecursive(File f) {
+        if (f == null || !f.exists()) return;
+        if (f.isDirectory()) { File[] cs = f.listFiles(); if (cs != null) for (File c : cs) deleteRecursive(c); }
+        try { f.delete(); } catch (Exception ignore) {}
+    }
+
     private JSONObject importProjectFile() {
         CompletableFuture<JSONObject> fut = begin("import");
         Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT);
@@ -800,6 +864,23 @@ public class AppApi {
                         res.put("ok", false).put("error", e.getMessage() == null ? "视频读取失败" : e.getMessage());
                     } finally {
                         try { tmp.delete(); } catch (Exception ignore) {}
+                    }
+                } else {
+                    res.put("ok", false).put("cancelled", true);
+                }
+            } else if (requestCode == REQ_RECON_CAPTURE) {
+                if (resultCode == Activity.RESULT_OK && data != null) {
+                    String sj = data.getStringExtra("summary");
+                    if (sj == null || sj.trim().isEmpty()) {
+                        res.put("ok", false).put("error", "未返回采集结果");
+                    } else {
+                        try {
+                            JSONObject sum = new JSONObject(sj);
+                            sum.put("ok", true);
+                            res = sum;
+                        } catch (Exception e) {
+                            res.put("ok", false).put("error", "采集结果格式无效");
+                        }
                     }
                 } else {
                     res.put("ok", false).put("cancelled", true);

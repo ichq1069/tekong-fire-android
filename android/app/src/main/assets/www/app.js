@@ -343,7 +343,7 @@ function homeHtml(){
 function projectHtml(){
   const p = ST.proj || {}; const m = ensureMobile(p);
   const events = getEvents(p); const photos = m.photos || []; const sketches = m.sketches || []; const keyPoints = m.keyPoints || []; const videos = m.videos || [];
-  const tabs = [['overview', '概况'], ['draw', '图纸'], ['sketch', '草图' + (sketches.length ? ' ' + sketches.length : '')], ['keypoints', '关键点' + (keyPoints.length ? ' ' + keyPoints.length : '')], ['timeline', '时间线' + (events.length ? ' ' + events.length : '')], ['photos', '照片' + (photos.length ? ' ' + photos.length : '')], ['videos', '视频' + (videos.length ? ' ' + videos.length : '')], ['export', '导出']];
+  const tabs = [['overview', '概况'], ['draw', '图纸'], ['sketch', '草图' + (sketches.length ? ' ' + sketches.length : '')], ['keypoints', '关键点' + (keyPoints.length ? ' ' + keyPoints.length : '')], ['timeline', '时间线' + (events.length ? ' ' + events.length : '')], ['photos', '照片' + (photos.length ? ' ' + photos.length : '')], ['videos', '视频' + (videos.length ? ' ' + videos.length : '')], ['recon', '3D采集'], ['export', '导出']];
   const tabHtml = '<div class="seg-tabs">' + tabs.map(([k, label]) => '<button type="button" class="' + (ST.tab === k ? 'active' : '') + '" data-act="tab" data-tab="' + k + '">' + label + '</button>').join('') + '</div>';
   let body = '';
   if (ST.tab === 'draw') body = drawHtml(p);
@@ -352,6 +352,7 @@ function projectHtml(){
   else if (ST.tab === 'timeline') body = timelineHtml(events);
   else if (ST.tab === 'photos') body = photosHtml(photos);
   else if (ST.tab === 'videos') body = videosHtml(videos);
+  else if (ST.tab === 'recon') body = reconHtml();
   else if (ST.tab === 'export') body = exportHtml(p, m);
   else body = overviewHtml(p, m, events);
   return '<div class="page project">' +
@@ -726,6 +727,53 @@ async function deleteVideoFlow(){
   if (!ok) return;
   const m = ensureMobile(ST.proj); m.videos = (m.videos || []).filter(x => x.id !== id);
   render(); await flushSave(true); toast('已删除视频');
+}
+
+
+/* ------------------------------ 3D 采集（v1.6.0 MVP） ------------------------------ */
+function reconHtml(){
+  const p = ST.proj || {}; const m = ensureMobile(p);
+  const r = ST.reconLast;
+  const last = r ? ('<div class="card"><div class="card-title">最近采集包</div>' +
+    '<div class="kv"><span>采集标识</span><b>' + esc(r.captureId || '') + '</b></div>' +
+    '<div class="kv"><span>时长 / 视频</span><b>' + esc(fmtDur(r.durationMs || 0)) + ' · ' + esc(r.videoW || '') + '×' + esc(r.videoH || '') + '</b></div>' +
+    '<div class="kv"><span>IMU 样本</span><b>加速度 ' + esc(r.accelSamples || 0) + ' · 陀螺仪 ' + esc(r.gyroSamples || 0) + '（约 ' + esc(r.imuRateHz || 0) + ' Hz）</b></div>' +
+    '<div class="kv"><span>标尺</span><b>' + (r.hasScale ? esc(r.scaleLengthMm) + ' mm' : '未提供（仅示意）') + '</b></div>' +
+    '<div class="kv"><span>采集包大小</span><b>' + esc(fmtBytes(r.size || 0)) + '</b></div>' +
+    '<div class="photo-actions" style="margin:8px 0 0"><button type="button" class="btn primary" data-act="recon-export">💾 保存 .tkcap 到手机</button><button type="button" class="btn danger-ghost" data-act="recon-discard">丢弃</button></div></div>') : '';
+  return '<div class="card"><div class="card-title">3D 采集（视频 + IMU + 相机内参 + 标尺）</div>' +
+    field('场次 / 房间', '<input id="rcScene" class="input" value="" placeholder="如：客厅 / 东侧卧室">') +
+    field('比例标尺长度（mm，可留空）', '<input id="rcScale" class="input" type="number" min="0" step="1" value="" placeholder="已知长度标尺，如 1000">') +
+    field('备注', '<input id="rcNotes" class="input" value="" placeholder="采集说明（可选）">') +
+    '<p class="hint">点击下方按钮进入原生采集页：预览就绪后点「开始录制」，手机慢速平稳移动、走闭合回路并保持画面重叠（最长约 3 分钟）；录制结束自动生成 .tkcap（含 video/main.mp4、sensor/accel.csv、sensor/gyro.csv、camera/intrinsics.json、markers/scale.json）。回到本页可「保存 .tkcap 到手机」，再导入电脑端「3D复原」重建（轻量引擎，未提供标尺时仅示意；未做镜头标定）。</p></div>' +
+    '<div class="photo-actions"><button type="button" class="btn primary" data-act="recon-start">🎥 进入 3D 采集</button></div>' + last;
+}
+async function reconStartFlow(){
+  try {
+    const p = ST.proj || {}; const m = ensureMobile(p);
+    const sceneName = ($('rcScene') && $('rcScene').value || '').trim();
+    const scale = parseFloat(($('rcScale') && $('rcScale').value) || '0') || 0;
+    const notes = ($('rcNotes') && $('rcNotes').value || '').trim();
+    const r = await api('reconCapture', { sceneName: sceneName, scaleLengthMm: scale, notes: notes, operator: m.investigator || '', projectName: p.projectName || '', projectId: ST.curId || '' });
+    if (!r || r.cancelled) return;
+    if (!r.ok) { toast('3D 采集失败：' + ((r && r.error) || '未知错误'), true); return; }
+    ST.reconLast = r; render();
+    toast('已生成采集包 ' + (r.captureId || '') + '（' + fmtBytes(r.size || 0) + '）');
+  } catch (e) { toast('3D 采集失败：' + errText(e), true); }
+}
+async function reconExportFlow(){
+  const r0 = ST.reconLast; if (!r0 || !r0.captureId) { toast('没有可保存的采集包', true); return; }
+  try {
+    const r = await api('reconExport', { captureId: r0.captureId });
+    if (r && r.cancelled) return;
+    if (r && r.ok) toast('已保存采集包：' + r0.captureId + '.tkcap'); else toast('保存失败：' + ((r && r.error) || '未知错误'), true);
+  } catch (e) { toast('保存失败：' + errText(e), true); }
+}
+async function reconDiscardFlow(){
+  const r0 = ST.reconLast; if (!r0 || !r0.captureId) return;
+  const ok = await confirmBox('丢弃采集包', '确定丢弃这次 3D 采集包吗？（未保存到手机存储将无法找回）', '丢弃', '取消');
+  if (!ok) return;
+  try { await api('reconDiscard', { captureId: r0.captureId }); ST.reconLast = null; render(); toast('已丢弃采集包'); } catch (e) { toast('操作失败：' + errText(e), true); }
 }
 
 /* ------------------------------ 现场草图（手绘 + 文字标注） ------------------------------ */
@@ -1223,7 +1271,7 @@ function buildReportHtml(){
     '<h2>六、现场勘验关键点（' + keyPoints.length + ' 条）</h2>' + (keyPoints.length ? '<table><thead><tr><th style="width:36px">序号</th><th style="width:76px">类别</th><th style="width:100px">位置 / 区域</th><th>关键点描述</th><th style="width:70px">语音</th></tr></thead><tbody>' + kpRows + '</tbody></table>' : '<p class="sub">暂无关键点记录。</p>') +
     '<h2>七、现场备注</h2>' + (m.notes ? '<div class="note">' + esc(m.notes) + '</div>' : '<p class="sub">无。</p>') +
     statsLine +
-    '<div class="foot">由「特控火调勘查通 · 安卓版 v' + esc((ST.info && ST.info.version) || '1.5.0') + '」生成 · ' + esc(APP_COPYRIGHT) + '</div></body></html>';
+    '<div class="foot">由「特控火调勘查通 · 安卓版 v' + esc((ST.info && ST.info.version) || '1.6.0') + '」生成 · ' + esc(APP_COPYRIGHT) + '</div></body></html>';
 }
 
 function exportHtml(p, m){
@@ -1686,6 +1734,9 @@ document.addEventListener('click', async e => {
       case 'photo-save': savePhotoCaption(); return;
       case 'photo-delete': await deletePhotoFlow(); return;
       case 'add-video': await addVideoFlow(el.dataset.source); return;
+      case 'recon-start': await reconStartFlow(); return;
+      case 'recon-export': await reconExportFlow(); return;
+      case 'recon-discard': await reconDiscardFlow(); return;
       case 'view-video': openVideoModal(el.dataset.id); return;
       case 'video-save': saveVideoCaption(); return;
       case 'video-delete': await deleteVideoFlow(); return;
