@@ -280,10 +280,8 @@ public class ReconCaptureActivity extends Activity implements SurfaceHolder.Call
         int n = WIZ_NAMES.length;
         long dur = (SystemClock.elapsedRealtimeNanos() - wizStepStartMono) / 1000000L;
         boolean ok = stepSatisfied();
-        String s = "第 " + (i + 1) + "/" + n + " 面：" + WIZ_NAMES[i] + "
-" + WIZ_TIPS[i] + "
-已录 " + String.format(Locale.US, "%.1f", dur / 1000.0) + "s / 需 " + (WIZ_MIN_DUR[i] / 1000) + "s" + (gyroSensor == null ? "（无陀螺仪，按时间判定）" : ("；转动 " + Math.round(wizRotDeg) + "° / 需 " + WIZ_MIN_ROT[i] + "°")) + (ok ? "
-✅ 本面已完成，可进入下一面" : "");
+        String nl = String.valueOf((char) 10);
+        String s = "第 " + (i + 1) + "/" + n + " 面：" + WIZ_NAMES[i] + nl + WIZ_TIPS[i] + nl + "已录 " + String.format(Locale.US, "%.1f", dur / 1000.0) + "s / 需 " + (WIZ_MIN_DUR[i] / 1000) + "s" + (gyroSensor == null ? "（无陀螺仪，按时间判定）" : ("；转动 " + Math.round(wizRotDeg) + "° / 需 " + WIZ_MIN_ROT[i] + "°")) + (ok ? (nl + "✅ 本面已完成，可进入下一面") : "");
         statusView.setText(s);
         recBtn.setEnabled(ok);
         recBtn.setText(i >= n - 1 ? "完成并生成 .tkcap" : "下一面 →");
