@@ -18,6 +18,7 @@ const ST = {
   drawPage: 'plan', drawCache: {}, drawLoadingFor: null, zoom: 1,
   modal: false, photoModalId: null, viewerSeq: 0, viewerPending: {}, lastLanSig: '',
   sketch: null, thumbs: {}, kpAudio: null, kpRecording: false, kpRecTimer: null, kpRecStartedAt: 0,
+  recSeg: 'inquiry', recKind: 'inquiry', recEditId: '',
   compassTimer: null, compassSeq: 0
 };
 
@@ -165,6 +166,216 @@ function compareEvents(a, b){
   return ka < kb ? -1 : ka > kb ? 1 : 0;
 }
 
+/* ------------------------------ 手机做笔录（询问笔录 / 勘验笔录，与电脑端 records 格式一致） ------------------------------ */
+function ensureRecords(p){
+  if (!p || typeof p !== 'object') return { version: 1, activeInquiryId: '', activeInspectionId: '', inquiries: [], inspections: [] };
+  let r = p.records;
+  if (!r || typeof r !== 'object' || Array.isArray(r)) r = p.records = { version: 1, activeInquiryId: '', activeInspectionId: '', inquiries: [], inspections: [] };
+  r.version = 1;
+  if (!Array.isArray(r.inquiries)) r.inquiries = [];
+  if (!Array.isArray(r.inspections)) r.inspections = [];
+  return r;
+}
+function recStr(v){ return v == null ? '' : String(v); }
+function blankInquiryRec(seq){
+  return { id: newLocalId('r'), seq: parseInt(seq, 10) > 0 ? parseInt(seq, 10) : 1, unitShort: '', unitSuffix: '消防救援局', timeStart: '', timeEnd: '', place: '', askerUnit: '', recorderUnit: '', name: '', gender: '', age: '', birth: '', idType: '居民身份证', idNo: '', hukou: '', isNpc: '否', address: '', phone: '', sameAddr: false, caseDesc: '', includeRights: true, includeClosing: true, tailMode: 'page', customHeader: {}, qa: [{ q: '你单位以前是否受过消防行政处罚？', a: '没有。' }] };
+}
+function blankInspectionRec(seq){
+  return { id: newLocalId('r'), seq: parseInt(seq, 10) > 0 ? parseInt(seq, 10) : 1, unitShort: '', unitSuffix: '消防救援局', timeStart: '', timeEnd: '', place: '', alarmTime: '', personnel: [{ name: '', unit: '', duty: '' }], weather: '晴', tempLow: '', tempHigh: '', windDir: '', windLevel: '', intro: '', env: '', prelim: '', detail: '', special: '', witnessRows: 1 };
+}
+function normInquiryRec(r, idx){
+  const b = blankInquiryRec((r && r.seq) || idx + 1);
+  const o = Object.assign(b, r || {});
+  o.id = recStr(o.id) || b.id; o.seq = Math.max(1, parseInt(o.seq, 10) || idx + 1);
+  o.unitSuffix = recStr(o.unitSuffix) || '消防救援局';
+  o.includeRights = o.includeRights !== false; o.includeClosing = o.includeClosing !== false;
+  o.tailMode = o.tailMode === 'content' ? 'content' : 'page';
+  o.isNpc = o.isNpc === '是' ? '是' : '否';
+  o.idType = recStr(o.idType) || '居民身份证';
+  o.sameAddr = o.sameAddr === true;
+  if (!o.customHeader || typeof o.customHeader !== 'object' || Array.isArray(o.customHeader)) o.customHeader = {};
+  o.qa = (Array.isArray(o.qa) ? o.qa : []).filter(x => x && typeof x === 'object').map(x => ({ q: recStr(x.q), a: recStr(x.a) }));
+  if (!o.qa.length) o.qa = [{ q: '', a: '' }];
+  return o;
+}
+function normInspectionRec(r, idx){
+  const b = blankInspectionRec((r && r.seq) || idx + 1);
+  const o = Object.assign(b, r || {});
+  o.id = recStr(o.id) || b.id; o.seq = Math.max(1, parseInt(o.seq, 10) || idx + 1);
+  o.unitSuffix = recStr(o.unitSuffix) || '消防救援局';
+  o.witnessRows = Math.min(3, Math.max(1, parseInt(o.witnessRows, 10) || 1));
+  o.personnel = (Array.isArray(o.personnel) ? o.personnel : []).filter(x => x && typeof x === 'object').map(x => ({ name: recStr(x.name), unit: recStr(x.unit), duty: recStr(x.duty) }));
+  if (!o.personnel.length) o.personnel = [{ name: '', unit: '', duty: '' }];
+  return o;
+}
+function recordsEnsure(p){
+  const r = ensureRecords(p);
+  r.inquiries = r.inquiries.map((x, i) => normInquiryRec(x, i));
+  r.inspections = r.inspections.map((x, i) => normInspectionRec(x, i));
+  if (!r.inquiries.some(x => x.id === r.activeInquiryId)) r.activeInquiryId = r.inquiries[0] ? r.inquiries[0].id : '';
+  if (!r.inspections.some(x => x.id === r.activeInspectionId)) r.activeInspectionId = r.inspections[0] ? r.inspections[0].id : '';
+  return r;
+}
+function recFind(kind, id){
+  if (!ST.proj || !id) return null;
+  const r = ensureRecords(ST.proj);
+  const list = kind === 'inspection' ? r.inspections : r.inquiries;
+  return list.find(x => x && x.id === id) || null;
+}
+function recSelOpts(opts, cur){ return opts.map(o => '<option value="' + esc(o[0]) + '"' + (o[0] === cur ? ' selected' : '') + '>' + esc(o[1]) + '</option>').join(''); }
+function recFmtShortTime(v){ const s = String(v || '').replace('T', ' '); return s ? s.slice(0, 16) : ''; }
+function recCheckRow(label, key, rec){
+  return '<label style="display:flex;align-items:center;gap:10px;padding:8px 2px;font-size:14px"><input type="checkbox" data-rec-field="' + key + '" data-rec-id="' + esc(rec.id) + '"' + (rec[key] ? ' checked' : '') + '><span>' + esc(label) + '</span></label>';
+}
+function recordsHtml(p){
+  const r = recordsEnsure(p);
+  if (ST.recEditId) {
+    const rec = recFind(ST.recKind, ST.recEditId);
+    if (rec) return ST.recKind === 'inspection' ? recInspEditHtml(rec) : recInqEditHtml(rec);
+    ST.recEditId = '';
+  }
+  const seg = ST.recSeg === 'inspection' ? 'inspection' : 'inquiry';
+  const list = seg === 'inspection' ? r.inspections : r.inquiries;
+  const head = '<div class="seg"><button type="button" class="' + (seg === 'inquiry' ? 'active' : '') + '" data-act="rec-seg" data-seg="inquiry">询问笔录 ' + r.inquiries.length + '</button><button type="button" class="' + (seg === 'inspection' ? 'active' : '') + '" data-act="rec-seg" data-seg="inspection">勘验笔录 ' + r.inspections.length + '</button></div>';
+  const addBtn = '<div class="btn-row" style="margin:10px 0"><button type="button" class="btn primary block" data-act="rec-add" data-kind="' + seg + '">＋ 新建' + (seg === 'inspection' ? '勘验笔录' : '询问笔录') + '</button></div>';
+  const cards = list.length ? list.map((rec, i) => {
+    const title = seg === 'inspection' ? (rec.place || rec.unitShort || ('现场勘验笔录 ' + (i + 1))) : ((rec.name || '未填写被询问人') + ' · 第 ' + rec.seq + ' 次');
+    const l1 = seg === 'inspection' ? ([rec.timeStart ? recFmtShortTime(rec.timeStart) : '', rec.place || ''].filter(Boolean).join(' · ') || '时间 / 地点未填') : ([rec.timeStart ? recFmtShortTime(rec.timeStart) : '', rec.place || ''].filter(Boolean).join(' · ') || '时间 / 地点未填');
+    const l2 = seg === 'inspection' ? ('参加人员：' + (((rec.personnel || []).map(x => x.name).filter(Boolean)).join('、') || '未填') + ' · 细项 ' + String(rec.detail || '').length + ' 字') : ('手机：' + (rec.phone || '未填') + ' · 问答 ' + (rec.qa || []).length + ' 条');
+    return '<div class="card"><div class="card-title">' + esc(title) + '</div><div class="kv"><span>' + (seg === 'inspection' ? '时间地点' : '询问时间') + '</span><b>' + esc(l1) + '</b></div><div class="kv"><span>' + (seg === 'inspection' ? '人员摘要' : '被询问人') + '</span><b>' + esc(l2) + '</b></div>' +
+      '<div class="btn-row" style="margin-top:8px"><button type="button" class="btn small primary" data-act="rec-edit" data-kind="' + seg + '" data-id="' + esc(rec.id) + '">编辑</button><button type="button" class="btn small" data-act="rec-del" data-kind="' + seg + '" data-id="' + esc(rec.id) + '">删除</button></div></div>';
+  }).join('') : '<div class="empty small"><div class="empty-ico">📝</div><div class="empty-title">还没有' + (seg === 'inspection' ? '勘验笔录' : '询问笔录') + '</div><div class="empty-sub">在手机上直接做笔录，回传电脑端后可继续编辑并导出 Word / PDF。</div></div>';
+  const hint = '<p class="hint">手机笔录保存在项目 records 中（与电脑端 v3.x 完全兼容），随 .fsp 导出 / 微信分享 / 局域网导出与共享同步回传电脑端；电脑端「询问笔录 / 勘验笔录」页可直接继续编辑、套用模板并导出 Word / PDF。记录报告 HTML 会附笔录清单。未联网、不上传云端。</p>';
+  return head + addBtn + cards + hint;
+}
+function recEditHead(title, kind){
+  return '<div class="btn-row" style="margin-bottom:8px"><button type="button" class="btn" data-act="rec-back">‹ 返回笔录列表</button><button type="button" class="btn primary" data-act="rec-done">完成并保存</button></div><div class="card"><div class="card-title">' + esc(title) + '</div><p class="hint">编辑内容会随输入实时写入项目并自动保存，无需手动保存；点「完成并保存」返回列表。</p></div>';
+}
+function recInqEditHtml(rec){
+  const rid = esc(rec.id);
+  const inp = (label, key, ph, type) => field(label, '<input class="input" type="' + (type || 'text') + '" data-rec-field="' + key + '" data-rec-id="' + rid + '" value="' + esc(rec[key] || '') + '" placeholder="' + esc(ph || '') + '"' + (key === 'address' && rec.sameAddr ? ' readonly' : '') + '>');
+  const sel = (label, key, opts) => field(label, '<select class="input" data-rec-field="' + key + '" data-rec-id="' + rid + '">' + recSelOpts(opts, rec[key] || '') + '</select>');
+  const ta = (label, key, rows, ph) => field(label, '<textarea class="textarea" rows="' + (rows || 3) + '" data-rec-field="' + key + '" data-rec-id="' + rid + '" placeholder="' + esc(ph || '') + '">' + esc(rec[key] || '') + '</textarea>');
+  const qaHtml = (rec.qa || []).map((x, qi) => '<div class="card" style="padding:10px">' + field('问 ' + (qi + 1), '<textarea class="textarea" rows="2" data-rec-qa="' + qi + '" data-rec-qa-field="q" placeholder="提问内容…">' + esc(x.q || '') + '</textarea>') + field('答 ' + (qi + 1), '<textarea class="textarea" rows="2" data-rec-qa="' + qi + '" data-rec-qa-field="a" placeholder="回答内容…">' + esc(x.a || '') + '</textarea>') + '<div class="btn-row" style="margin-top:6px"><button type="button" class="btn small" data-act="rec-qa-del" data-idx="' + qi + '">删除此问</button></div></div>').join('');
+  return recEditHead('编辑询问笔录 · ' + (rec.name || '未填写被询问人') + ' · 第 ' + rec.seq + ' 次', 'inquiry') +
+    '<div class="card"><div class="card-title">办案单位与时间地点</div>' +
+      field('消防救援机构简称（如 XX区 / XX市）', '<input class="input" data-rec-field="unitShort" data-rec-id="' + rid + '" value="' + esc(rec.unitShort || '') + '" placeholder="XX区">') +
+      inp('机构后缀（默认 消防救援局）', 'unitSuffix', '消防救援局') +
+      inp('询问开始时间', 'timeStart', '', 'datetime-local') + inp('询问结束时间', 'timeEnd', '', 'datetime-local') +
+      inp('询问地点', 'place', '如：XX消防救援站询问室 / 现场指挥所') +
+      inp('询问人单位', 'askerUnit', '如：XX区消防救援大队') + inp('记录人单位', 'recorderUnit', '如：XX区消防救援大队') +
+    '</div>' +
+    '<div class="card"><div class="card-title">被询问人信息</div>' +
+      inp('姓名', 'name', '被询问人姓名') +
+      sel('性别', 'gender', [['', '（请选择）'], ['男', '男'], ['女', '女']]) +
+      inp('年龄', 'age', '周岁') + inp('出生日期', 'birth', '如 1990年01月01日') +
+      sel('身份证件种类', 'idType', [['居民身份证', '居民身份证'], ['护照', '护照'], ['军官证', '军官证'], ['其他', '其他']]) +
+      inp('证件号码', 'idNo', '身份证号等') +
+      inp('户籍地', 'hukou', '户籍所在地') +
+      recCheckRow('现住址与户籍地相同', 'sameAddr', rec) +
+      inp('现住址', 'address', '现居住地址') +
+      inp('联系电话', 'phone', '手机号码') +
+      sel('是否人大代表', 'isNpc', [['否', '否'], ['是', '是']]) +
+    '</div>' +
+    '<div class="card"><div class="card-title">案件说明与版式选项</div>' +
+      ta('案件基本情况 / 询问事由', 'caseDesc', 3, '简要写明火灾时间、地点、起火单位等') +
+      recCheckRow('包含权利义务告知', 'includeRights', rec) +
+      recCheckRow('包含结尾确认语（以上说的是否属实…）', 'includeClosing', rec) +
+      sel('签名页版式', 'tailMode', [['page', '签名页另起一页'], ['content', '签名紧随正文']]) +
+    '</div>' +
+    '<div class="card"><div class="card-title">问答记录（' + (rec.qa || []).length + ' 条）</div>' + qaHtml + '<div class="btn-row" style="margin-top:8px"><button type="button" class="btn primary block" data-act="rec-qa-add">＋ 添加一问一答</button></div></div>' +
+    '<div class="btn-row" style="margin:10px 0"><button type="button" class="btn" data-act="rec-back">‹ 返回笔录列表</button><button type="button" class="btn primary" data-act="rec-done">完成并保存</button></div>';
+}
+function recInspEditHtml(rec){
+  const rid = esc(rec.id);
+  const inp = (label, key, ph, type) => field(label, '<input class="input" type="' + (type || 'text') + '" data-rec-field="' + key + '" data-rec-id="' + rid + '" value="' + esc(rec[key] || '') + '" placeholder="' + esc(ph || '') + '">');
+  const sel = (label, key, opts) => field(label, '<select class="input" data-rec-field="' + key + '" data-rec-id="' + rid + '">' + recSelOpts(opts, rec[key] || '') + '</select>');
+  const ta = (label, key, rows, ph) => field(label, '<textarea class="textarea" rows="' + (rows || 3) + '" data-rec-field="' + key + '" data-rec-id="' + rid + '" placeholder="' + esc(ph || '') + '">' + esc(rec[key] || '') + '</textarea>');
+  const perHtml = (rec.personnel || []).map((x, pi) => '<div class="card" style="padding:10px"><div class="card-title" style="margin-bottom:4px">参加勘验人员 ' + (pi + 1) + '</div>' +
+    field('姓名', '<input class="input" data-rec-person="' + pi + '" data-rec-person-field="name" value="' + esc(x.name || '') + '" placeholder="姓名">') +
+    field('单位', '<input class="input" data-rec-person="' + pi + '" data-rec-person-field="unit" value="' + esc(x.unit || '') + '" placeholder="单位">') +
+    field('职务 / 职称', '<input class="input" data-rec-person="' + pi + '" data-rec-person-field="duty" value="' + esc(x.duty || '') + '" placeholder="如：大队长 / 参谋">') +
+    '<div class="btn-row" style="margin-top:6px"><button type="button" class="btn small" data-act="rec-person-del" data-idx="' + pi + '">删除此人员</button></div></div>').join('');
+  return recEditHead('编辑勘验笔录 · ' + (rec.place || rec.unitShort || '现场勘验笔录'), 'inspection') +
+    '<div class="card"><div class="card-title">办案单位与勘验时间地点</div>' +
+      inp('消防救援机构简称（如 XX区 / XX市）', 'unitShort', 'XX区') +
+      inp('机构后缀（默认 消防救援局）', 'unitSuffix', '消防救援局') +
+      inp('勘验开始时间', 'timeStart', '', 'datetime-local') + inp('勘验结束时间', 'timeEnd', '', 'datetime-local') +
+      inp('接警时间', 'alarmTime', '', 'datetime-local') +
+      inp('勘验地点', 'place', '如：XX区某小区3栋2单元501室') +
+    '</div>' +
+    '<div class="card"><div class="card-title">气象条件</div>' +
+      sel('天气', 'weather', [['晴', '晴'], ['多云', '多云'], ['阴', '阴'], ['小雨', '小雨'], ['中雨', '中雨'], ['大雨', '大雨'], ['雪', '雪'], ['雾', '雾'], ['其他', '其他']]) +
+      inp('最低气温（℃）', 'tempLow', '如 12') + inp('最高气温（℃）', 'tempHigh', '如 21') +
+      inp('风向', 'windDir', '如 东北') + inp('风力（级）', 'windLevel', '如 2') +
+      sel('见证人人数（末尾签字行）', 'witnessRows', [['1', '1 人'], ['2', '2 人'], ['3', '3 人']]) +
+    '</div>' +
+    '<div class="card"><div class="card-title">参加勘验人员（' + (rec.personnel || []).length + ' 人）</div>' + perHtml + '<div class="btn-row" style="margin-top:8px"><button type="button" class="btn primary block" data-act="rec-person-add">＋ 添加人员</button></div></div>' +
+    '<div class="card"><div class="card-title">勘验记录</div>' +
+      ta('勘验情况（接警、封闭现场等导语）', 'intro', 4, '接 119 指挥中心传警称……对起火现场进行封闭并勘验，勘验情况记录如下：') +
+      ta('（一）环境勘验', 'env', 4) +
+      ta('（二）初步勘验', 'prelim', 4) +
+      '<div class="btn-row" style="margin:4px 0 8px"><button type="button" class="btn small" data-act="rec-insert-kp">插入关键点要点到「（三）细项勘验」</button></div>' +
+      ta('（三）细项勘验', 'detail', 6) +
+      ta('（四）专项勘验', 'special', 4) +
+    '</div>' +
+    '<div class="btn-row" style="margin:10px 0"><button type="button" class="btn" data-act="rec-back">‹ 返回笔录列表</button><button type="button" class="btn primary" data-act="rec-done">完成并保存</button></div>';
+}
+function applyRecInput(el){
+  if (!el || !el.dataset || ST.view !== 'project' || !ST.proj) return false;
+  const rf = el.dataset.recField;
+  if (rf) {
+    const rec = recFind(ST.recKind, el.dataset.recId);
+    if (!rec) return false;
+    if (el.type === 'checkbox') rec[rf] = !!el.checked; else rec[rf] = el.value;
+    if (rf === 'sameAddr') {
+      const addr = document.querySelector('[data-rec-field="address"]');
+      if (rec.sameAddr) { rec.address = rec.hukou || ''; if (addr) { addr.value = rec.address; addr.readOnly = true; } }
+      else if (addr) { addr.readOnly = false; }
+    }
+    if (rf === 'hukou' && rec.sameAddr) { rec.address = rec.hukou || ''; const addr = document.querySelector('[data-rec-field="address"]'); if (addr) addr.value = rec.address; }
+    scheduleSave(); return true;
+  }
+  const rq = el.dataset.recQa;
+  if (rq != null && el.dataset.recQaField) {
+    const rec = recFind('inquiry', ST.recEditId); const row = rec && rec.qa[parseInt(rq, 10)];
+    if (!row) return false;
+    row[el.dataset.recQaField] = el.value; scheduleSave(); return true;
+  }
+  const rp = el.dataset.recPerson;
+  if (rp != null && el.dataset.recPersonField) {
+    const rec = recFind('inspection', ST.recEditId); const row = rec && rec.personnel[parseInt(rp, 10)];
+    if (!row) return false;
+    row[el.dataset.recPersonField] = el.value; scheduleSave(); return true;
+  }
+  return false;
+}
+async function addRecordFlow(kind){
+  const k = kind === 'inspection' ? 'inspection' : 'inquiry';
+  const r = recordsEnsure(ST.proj);
+  const list = k === 'inspection' ? r.inspections : r.inquiries;
+  const rec = k === 'inspection' ? blankInspectionRec(list.length + 1) : blankInquiryRec(list.length + 1);
+  const m = ensureMobile(ST.proj);
+  if (m.unit && !rec.unitShort) rec.unitShort = String(m.unit).slice(0, 20);
+  if (m.address && !rec.place && k === 'inspection') rec.place = m.address;
+  list.push(rec);
+  if (k === 'inspection') r.activeInspectionId = rec.id; else r.activeInquiryId = rec.id;
+  ST.recKind = k; ST.recEditId = rec.id; ST.recSeg = k;
+  scheduleSave(); render(); window.scrollTo(0, 0);
+}
+async function delRecordFlow(kind, id){
+  const k = kind === 'inspection' ? 'inspection' : 'inquiry';
+  const r = recordsEnsure(ST.proj);
+  const list = k === 'inspection' ? r.inspections : r.inquiries;
+  const rec = list.find(x => x.id === id); if (!rec) return;
+  const title = k === 'inspection' ? (rec.place || '现场勘验笔录') : ((rec.name || '未填写被询问人') + ' · 第 ' + rec.seq + ' 次');
+  const ok = await confirmBox('删除笔录', '确定删除这份' + (k === 'inspection' ? '勘验笔录' : '询问笔录') + '吗？\n\n' + title, '删除', '取消');
+  if (!ok) return;
+  if (k === 'inspection') r.inspections = r.inspections.filter(x => x.id !== id); else r.inquiries = r.inquiries.filter(x => x.id !== id);
+  if (ST.recEditId === id) ST.recEditId = '';
+  render(); await flushSave(true); toast('已删除笔录');
+}
+
 /* ------------------------------ 数据加载 / 保存 ------------------------------ */
 async function loadProjects(){
   try { const r = await api('projectsList', {}); if (r && r.ok) ST.projects = r.projects || []; } catch (e) {}
@@ -266,6 +477,7 @@ async function goHome(){
   await flushSave();
   ST.view = 'home'; ST.curId = null; ST.curMeta = null; ST.proj = null; ST.tab = 'overview'; ST.dirty = false; ST.saving = false;
   ST.sketch = null; ST.thumbs = {}; ST.kpAudio = null; ST.kpRecording = false; stopKpTimer();
+  ST.recSeg = 'inquiry'; ST.recKind = 'inquiry'; ST.recEditId = '';
   render(); window.scrollTo(0, 0);
   await loadProjects(); render();
   refreshLan(false);
@@ -286,7 +498,8 @@ async function openProject(id){
   try { p = JSON.parse(r.text); } catch (e) { toast('打开失败：项目内容无效', true); return; }
   if (!p || typeof p !== 'object') { toast('打开失败：项目内容无效', true); return; }
   p.pages = (p.pages && typeof p.pages === 'object') ? p.pages : {};
-  ST.curId = id; ST.curMeta = r; ST.proj = p; ensureMobile(p);
+  ST.curId = id; ST.curMeta = r; ST.proj = p; ensureMobile(p); recordsEnsure(p);
+  ST.recSeg = 'inquiry'; ST.recKind = 'inquiry'; ST.recEditId = '';
   ST.baseRev = r.shared ? (r.shareRev || 0) : null;
   ST.dirty = false; ST.saving = false; ST.savedAt = r.updatedAt || 0;
   ST.drawCache = {}; ST.drawLoadingFor = null; ST.drawPage = 'plan'; ST.tab = 'overview'; ST.view = 'project';
@@ -295,6 +508,7 @@ async function openProject(id){
 }
 async function switchTab(tab){
   if (!ST.proj) return;
+  if (tab !== 'records') ST.recEditId = '';
   ST.tab = tab; render();
   if (tab === 'export') refreshLan(false);
 }
@@ -343,12 +557,14 @@ function homeHtml(){
 function projectHtml(){
   const p = ST.proj || {}; const m = ensureMobile(p);
   const events = getEvents(p); const photos = m.photos || []; const sketches = m.sketches || []; const keyPoints = m.keyPoints || []; const videos = m.videos || [];
-  const tabs = [['overview', '概况'], ['draw', '图纸'], ['sketch', '草图' + (sketches.length ? ' ' + sketches.length : '')], ['keypoints', '关键点' + (keyPoints.length ? ' ' + keyPoints.length : '')], ['timeline', '时间线' + (events.length ? ' ' + events.length : '')], ['photos', '照片' + (photos.length ? ' ' + photos.length : '')], ['videos', '视频' + (videos.length ? ' ' + videos.length : '')], ['recon', '3D采集'], ['export', '导出']];
+  const recAll = recordsEnsure(p); const recCount = recAll.inquiries.length + recAll.inspections.length;
+  const tabs = [['overview', '概况'], ['draw', '图纸'], ['sketch', '草图' + (sketches.length ? ' ' + sketches.length : '')], ['keypoints', '关键点' + (keyPoints.length ? ' ' + keyPoints.length : '')], ['records', '笔录' + (recCount ? ' ' + recCount : '')], ['timeline', '时间线' + (events.length ? ' ' + events.length : '')], ['photos', '照片' + (photos.length ? ' ' + photos.length : '')], ['videos', '视频' + (videos.length ? ' ' + videos.length : '')], ['recon', '3D采集'], ['export', '导出']];
   const tabHtml = '<div class="seg-tabs">' + tabs.map(([k, label]) => '<button type="button" class="' + (ST.tab === k ? 'active' : '') + '" data-act="tab" data-tab="' + k + '">' + label + '</button>').join('') + '</div>';
   let body = '';
   if (ST.tab === 'draw') body = drawHtml(p);
   else if (ST.tab === 'sketch') body = sketchHtml(m, sketches);
   else if (ST.tab === 'keypoints') body = keyPointsHtml(m, keyPoints);
+  else if (ST.tab === 'records') body = recordsHtml(p);
   else if (ST.tab === 'timeline') body = timelineHtml(events);
   else if (ST.tab === 'photos') body = photosHtml(photos);
   else if (ST.tab === 'videos') body = videosHtml(videos);
@@ -1261,6 +1477,12 @@ function buildReportHtml(){
     let b = 0, e = 0; st.households.forEach(h => { b += ((h && h.buildings) || []).length; e += ((h && h.equipment) || []).length; });
     if (st.households.length || b || e) statsLine = '<h2>八、关联统计</h2><p>损失统计表：' + st.households.length + ' 户，建构筑物 ' + b + ' 行，设备及其他财产 ' + e + ' 行（详细金额请在电脑端查看或导出）。</p>';
   }
+  const rcAll = recordsEnsure(p); let recHtml = '';
+  if (rcAll.inquiries.length || rcAll.inspections.length) {
+    const iqRows = rcAll.inquiries.map((q, i) => '<tr><td>询问笔录</td><td>' + (i + 1) + '</td><td>' + esc(q.name || '—') + '</td><td>' + esc([recFmtShortTime(q.timeStart), q.place || ''].filter(Boolean).join(' · ')) + '</td><td>' + (q.qa || []).length + ' 问</td></tr>').join('');
+    const inRows = rcAll.inspections.map((q, i) => '<tr><td>勘验笔录</td><td>' + (i + 1) + '</td><td>' + esc(q.place || q.unitShort || '—') + '</td><td>' + esc([recFmtShortTime(q.timeStart), q.place || ''].filter(Boolean).join(' · ')) + '</td><td>' + esc(((q.personnel || []).map(x => x.name).filter(Boolean)).join('、') || '—') + '</td></tr>').join('');
+    recHtml = '<h2>九、笔录清单（询问 ' + rcAll.inquiries.length + ' 份 / 勘验 ' + rcAll.inspections.length + ' 份）</h2><table><thead><tr><th style="width:74px">类型</th><th style="width:44px">序号</th><th>对象 / 地点</th><th>时间 / 地点</th><th>备注</th></tr></thead><tbody>' + iqRows + inRows + '</tbody></table><p class="sub">笔录正文保存在项目 records 中，随 .fsp 回传电脑端后可继续编辑并导出 Word / PDF。</p>';
+  }
   return '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>' + esc(p.projectName || '现场记录报告') + '</title><style>body{font-family:"Microsoft YaHei","PingFang SC",sans-serif;color:#1c2430;line-height:1.6;max-width:900px;margin:0 auto;padding:28px}h1{color:#b32424;font-size:24px;margin:0 0 4px}h2{font-size:17px;border-left:4px solid #c62f2f;padding-left:8px;margin:26px 0 10px}.sub{color:#6b7480;font-size:13px}table{width:100%;border-collapse:collapse;font-size:13px}th,td{border:1px solid #d7dce3;padding:6px 8px;vertical-align:top;text-align:left}th{background:#f3f4f6}.info td:nth-child(1),.info td:nth-child(3){width:100px;background:#f8f9fb;font-weight:600}.photos,.sketches{display:grid;grid-template-columns:repeat(2,1fr);gap:14px}figure{margin:0;border:1px solid #e2e6ec;border-radius:6px;padding:8px;page-break-inside:avoid}figure img{width:100%;display:block}figcaption{font-size:12px;color:#555;margin-top:6px}.note{white-space:pre-wrap;border:1px solid #e2e6ec;border-radius:6px;padding:10px;background:#fafbfc}.foot{margin-top:32px;color:#8a93a0;font-size:12px;text-align:center}@media print{body{padding:0}}</style></head><body>' +
     '<h1>' + esc(p.projectName || '火灾现场记录报告') + '</h1><div class="sub">现场记录报告 · 生成时间 ' + esc(fmtDateTime(Date.now())) + '</div>' +
     '<h2>一、基本信息</h2><table class="info"><tr><td>项目名称</td><td>' + esc(p.projectName || '') + '</td><td>起火时间</td><td>' + esc(m.fireTime || '') + '</td></tr>' +
@@ -1273,7 +1495,8 @@ function buildReportHtml(){
     '<h2>六、现场勘验关键点（' + keyPoints.length + ' 条）</h2>' + (keyPoints.length ? '<table><thead><tr><th style="width:36px">序号</th><th style="width:76px">类别</th><th style="width:100px">位置 / 区域</th><th>关键点描述</th><th style="width:70px">语音</th></tr></thead><tbody>' + kpRows + '</tbody></table>' : '<p class="sub">暂无关键点记录。</p>') +
     '<h2>七、现场备注</h2>' + (m.notes ? '<div class="note">' + esc(m.notes) + '</div>' : '<p class="sub">无。</p>') +
     statsLine +
-    '<div class="foot">由「特控火调勘查通 · 安卓版 v' + esc((ST.info && ST.info.version) || '1.7.0') + '」生成 · ' + esc(APP_COPYRIGHT) + '</div></body></html>';
+    recHtml +
+    '<div class="foot">由「特控火调勘查通 · 安卓版 v' + esc((ST.info && ST.info.version) || '1.8.0') + '」生成 · ' + esc(APP_COPYRIGHT) + '</div></body></html>';
 }
 
 function exportHtml(p, m){
@@ -1286,7 +1509,7 @@ function exportHtml(p, m){
       '<button type="button" class="btn block" data-act="save-phone" data-kind="fsp">导出项目文件 .fsp</button>' +
       '<button type="button" class="btn block" data-act="save-phone" data-kind="html">导出记录报告 .html</button>' +
       '<button type="button" class="btn block" data-act="save-phone" data-kind="png">导出' + pageName + ' PNG</button>' +
-    '</div><p class="hint">导出时由系统选择保存位置（如“下载”目录）。.fsp 含现场草图笔迹、关键点（文字及语音）与现场视频，可在电脑端「设置 → 导入项目文件」中打开；电脑端会自动把照片 / 关键点语音 / 视频载入素材库，并把手机视频同步到「项目视频」；记录报告 HTML 附带草图图片、关键点表与现场视频清单。</p></div>' +
+    '</div><p class="hint">导出时由系统选择保存位置（如“下载”目录）。.fsp 含现场草图笔迹、关键点（文字及语音）与现场视频，可在电脑端「设置 → 导入项目文件」中打开；电脑端会自动把照片 / 关键点语音 / 视频载入素材库，并把手机视频同步到「项目视频」；记录报告 HTML 附带草图图片、关键点表、现场视频清单与笔录清单；手机端笔录保存在项目 records 中，随 .fsp 回传电脑端后可在「询问笔录 / 勘验笔录」页继续编辑并导出 Word / PDF。</p></div>' +
     '<div class="card"><div class="card-title">分享到微信</div>' +
       '<div class="btn-col">' +
         '<button type="button" class="btn block wechat" data-act="share-wechat" data-kind="fsp">分享项目文件 .fsp 到微信</button>' +
@@ -1726,6 +1949,17 @@ document.addEventListener('click', async e => {
       case 'zoom-out': zoomDraw(-0.25); return;
       case 'zoom-reset': ST.zoom = 1; { const img = $('zoomImg'); if (img) img.style.width = '100%'; const btn = document.querySelector('[data-act="zoom-reset"]'); if (btn) btn.textContent = '100%'; } return;
       case 'export-draw-png': await saveToPhone('png'); return;
+      case 'rec-seg': ST.recSeg = el.dataset.seg === 'inspection' ? 'inspection' : 'inquiry'; render(); return;
+      case 'rec-add': await addRecordFlow(el.dataset.kind); return;
+      case 'rec-edit': ST.recKind = el.dataset.kind === 'inspection' ? 'inspection' : 'inquiry'; ST.recEditId = el.dataset.id || ''; render(); window.scrollTo(0, 0); return;
+      case 'rec-back': ST.recEditId = ''; render(); window.scrollTo(0, 0); return;
+      case 'rec-done': ST.recEditId = ''; render(); await flushSave(true); toast('笔录已保存（随项目文件同步到电脑端）'); return;
+      case 'rec-del': await delRecordFlow(el.dataset.kind, el.dataset.id); return;
+      case 'rec-qa-add': { const rec = recFind('inquiry', ST.recEditId); if (rec) { rec.qa.push({ q: '', a: '' }); scheduleSave(); render(); } return; }
+      case 'rec-qa-del': { const rec = recFind('inquiry', ST.recEditId); const i = parseInt(el.dataset.idx, 10) || 0; if (rec && rec.qa.length > 1) { rec.qa.splice(i, 1); scheduleSave(); render(); } else toast('至少保留一条问答', true); return; }
+      case 'rec-person-add': { const rec = recFind('inspection', ST.recEditId); if (rec) { rec.personnel.push({ name: '', unit: '', duty: '' }); scheduleSave(); render(); } return; }
+      case 'rec-person-del': { const rec = recFind('inspection', ST.recEditId); const i = parseInt(el.dataset.idx, 10) || 0; if (rec && rec.personnel.length > 1) { rec.personnel.splice(i, 1); scheduleSave(); render(); } else toast('至少保留一名人员', true); return; }
+      case 'rec-insert-kp': { const rec = recFind('inspection', ST.recEditId); if (!rec) return; const txt = kpDigestText(); if (!txt) { toast('还没有关键点记录', true); return; } rec.detail = (rec.detail ? rec.detail + '\n' : '') + txt; scheduleSave(); render(); toast('已把关键点要点追加到「（三）细项勘验」'); return; }
       case 'add-event': openEventModal(null); return;
       case 'edit-event': if (el.dataset.id) openEventModal(el.dataset.id); return;
       case 'ev-now': { const t = $('evTime'); if (t) { t.value = nowDisplayTime(); } return; }
@@ -1820,6 +2054,7 @@ document.addEventListener('click', async e => {
 document.addEventListener('input', e => {
   const el = e.target;
   if (!el || !el.dataset) return;
+  if (applyRecInput(el)) return;
   const f = el.dataset.field;
   if (!f || ST.view !== 'project' || !ST.proj) return;
   if (f === 'projectName') { ST.proj.projectName = el.value; scheduleSave(); return; }
@@ -1831,6 +2066,7 @@ document.addEventListener('input', e => {
 document.addEventListener('change', async e => {
   const el = e.target;
   if (!el) return;
+  if (el.type === 'checkbox' || el.tagName === 'SELECT') { if (applyRecInput(el)) return; }
   try {
     if (el.id === 'lanToggle') { await setLanEnabled(!!el.checked); return; }
     if (el.id === 'projShareToggle') { await toggleShare(ST.curId, !!el.checked); return; }
