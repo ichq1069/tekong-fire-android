@@ -745,6 +745,7 @@ function reconHtml(){
     field('场次 / 房间', '<input id="rcScene" class="input" value="" placeholder="如：客厅 / 东侧卧室">') +
     field('比例标尺长度（mm，可留空）', '<input id="rcScale" class="input" type="number" min="0" step="1" value="" placeholder="已知长度标尺，如 1000">') +
     field('备注', '<input id="rcNotes" class="input" value="" placeholder="采集说明（可选）">') +
+    '<label class="field"><span class="field-label">拍摄向导（推荐）</span><span style="display:flex;align-items:center;gap:8px"><input id="rcWizard" type="checkbox" checked><span class="hint" style="margin:0">按面逐步引导：起点 → 左墙 → 正前方 → 右墙 → 地面 → 桌面物品 → 回起点闭环；完成当前面才解锁下一面</span></span></label>' +
     '<p class="hint">点击下方按钮进入原生采集页：预览就绪后点「开始录制」，手机慢速平稳移动、走闭合回路并保持画面重叠（最长约 3 分钟）；录制结束自动生成 .tkcap（含 video/main.mp4、sensor/accel.csv、sensor/gyro.csv、camera/intrinsics.json、markers/scale.json）。回到本页可「保存 .tkcap 到手机」，再导入电脑端「3D复原」重建（轻量引擎，未提供标尺时仅示意；未做镜头标定）。</p></div>' +
     '<div class="photo-actions"><button type="button" class="btn primary" data-act="recon-start">🎥 进入 3D 采集</button></div>' + last;
 }
@@ -754,7 +755,8 @@ async function reconStartFlow(){
     const sceneName = ($('rcScene') && $('rcScene').value || '').trim();
     const scale = parseFloat(($('rcScale') && $('rcScale').value) || '0') || 0;
     const notes = ($('rcNotes') && $('rcNotes').value || '').trim();
-    const r = await api('reconCapture', { sceneName: sceneName, scaleLengthMm: scale, notes: notes, operator: m.investigator || '', projectName: p.projectName || '', projectId: ST.curId || '' });
+    const wizard = !($('rcWizard') && !$('rcWizard').checked);
+    const r = await api('reconCapture', { sceneName: sceneName, scaleLengthMm: scale, notes: notes, wizard: wizard, operator: m.investigator || '', projectName: p.projectName || '', projectId: ST.curId || '' });
     if (!r || r.cancelled) return;
     if (!r.ok) { toast('3D 采集失败：' + ((r && r.error) || '未知错误'), true); return; }
     ST.reconLast = r; render();
@@ -1271,7 +1273,7 @@ function buildReportHtml(){
     '<h2>六、现场勘验关键点（' + keyPoints.length + ' 条）</h2>' + (keyPoints.length ? '<table><thead><tr><th style="width:36px">序号</th><th style="width:76px">类别</th><th style="width:100px">位置 / 区域</th><th>关键点描述</th><th style="width:70px">语音</th></tr></thead><tbody>' + kpRows + '</tbody></table>' : '<p class="sub">暂无关键点记录。</p>') +
     '<h2>七、现场备注</h2>' + (m.notes ? '<div class="note">' + esc(m.notes) + '</div>' : '<p class="sub">无。</p>') +
     statsLine +
-    '<div class="foot">由「特控火调勘查通 · 安卓版 v' + esc((ST.info && ST.info.version) || '1.6.0') + '」生成 · ' + esc(APP_COPYRIGHT) + '</div></body></html>';
+    '<div class="foot">由「特控火调勘查通 · 安卓版 v' + esc((ST.info && ST.info.version) || '1.7.0') + '」生成 · ' + esc(APP_COPYRIGHT) + '</div></body></html>';
 }
 
 function exportHtml(p, m){

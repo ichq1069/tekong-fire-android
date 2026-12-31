@@ -535,6 +535,7 @@ public class AppApi {
         it.putExtra("projectName", args.optString("projectName", ""));
         it.putExtra("projectId", args.optString("projectId", ""));
         it.putExtra("scaleLengthMm", args.optDouble("scaleLengthMm", 0.0));
+        it.putExtra("wizard", args.optBoolean("wizard", true));
         launch(it, REQ_RECON_CAPTURE);
         return waitFuture(fut);
     }

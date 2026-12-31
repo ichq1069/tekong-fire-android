@@ -15,6 +15,8 @@ import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraManager;
 import android.media.MediaRecorder;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.util.SizeF;
 import android.view.Gravity;
@@ -59,6 +61,27 @@ public class ReconCaptureActivity extends Activity implements SurfaceHolder.Call
     private static final int REQ_CAM = 3001;
     private static final long MAX_DURATION_MS = 180000L;
     private static final long MIN_DURATION_MS = 800L;
+    private static final String[] WIZ_NAMES = {"起点定位", "左墙 / 左侧", "正前方（含门窗）", "右墙 / 右侧", "地面与脚下", "桌面与物品", "回到起点对齐"};
+    private static final String[] WIZ_TIPS = {
+        "站在房间入口或一角，手机保持水平，缓慢左右扫一下开始记录（约 3 秒）",
+        "面向左侧墙面，从一端缓慢平移到另一端，保持相邻画面重叠（约 7 秒）",
+        "正对前方墙面，缓慢从左到右扫过门窗、柜子等有纹理的位置（约 7 秒）",
+        "转向右侧墙面，同样慢速平稳扫过，不要长时间只拍白墙（约 7 秒）",
+        "手机向下倾斜，慢速扫过地面 / 脚下区域（约 6 秒）",
+        "对准桌面、设备、物品等有纹理的位置，环绕慢拍（约 8 秒）",
+        "回到起点方向，对准初始位置补拍 2–3 秒，形成闭环（约 4 秒）"};
+    private static final int[] WIZ_MIN_DUR = {3000, 7000, 7000, 7000, 6000, 8000, 4000};
+    private static final int[] WIZ_MIN_ROT = {15, 60, 60, 60, 50, 60, 20};
+    private boolean wizardOn = true;
+    private int wizStep = 0;
+    private long wizStepStartMono = 0L;
+    private double wizRotDeg = 0.0, wizLastGyroT = 0.0;
+    private final long[] wizStepStart = new long[16];
+    private final long[] wizStepEnd = new long[16];
+    private final double[] wizStepRot = new double[16];
+    private final boolean[] wizStepDone = new boolean[16];
+    private Handler wizHandler = null;
+    private Runnable wizTick = null;
 
     private SurfaceView surfaceView;
     private SurfaceHolder holder;
@@ -74,7 +97,19 @@ public class ReconCaptureActivity extends Activity implements SurfaceHolder.Call
             int type = ev.sensor.getType();
             float[] v = new float[]{ev.values[0], ev.values[1], ev.values[2]};
             if (type == Sensor.TYPE_ACCELEROMETER) { accelT.add(ev.timestamp); accelV.add(v); }
-            else if (type == Sensor.TYPE_GYROSCOPE) { gyroT.add(ev.timestamp); gyroV.add(v); }
+            else if (type == Sensor.TYPE_GYROSCOPE) {
+                gyroT.add(ev.timestamp); gyroV.add(v);
+                if (wizardOn && recording) {
+                    if (wizLastGyroT > 0) {
+                        double dt = (ev.timestamp - wizLastGyroT) / 1e9;
+                        if (dt > 0 && dt < 0.5) {
+                            double w = Math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+                            wizRotDeg += Math.toDegrees(w * dt);
+                        }
+                    }
+                    wizLastGyroT = ev.timestamp;
+                }
+            }
         }
         @Override public void onAccuracyChanged(Sensor s, int a) {}
     };
@@ -99,6 +134,7 @@ public class ReconCaptureActivity extends Activity implements SurfaceHolder.Call
             projectName = in.getStringExtra("projectName") == null ? "" : in.getStringExtra("projectName");
             projectId = in.getStringExtra("projectId") == null ? "" : in.getStringExtra("projectId");
             scaleLengthMm = in.getDoubleExtra("scaleLengthMm", 0.0);
+            wizardOn = in.getBooleanExtra("wizard", true);
         } catch (Exception ignore) {}
         SimpleDateFormat idf = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.CHINA);
         captureId = "3d-" + idf.format(new Date());
@@ -210,7 +246,62 @@ public class ReconCaptureActivity extends Activity implements SurfaceHolder.Call
     }
 
     private void onRecClicked() {
-        if (!recording) startRecording(); else stopRecordingAndBuild();
+        if (!recording) { startRecording(); return; }
+        if (!wizardOn) { stopRecordingAndBuild(); return; }
+        if (stepSatisfied()) advanceWizard();
+    }
+
+    private boolean stepSatisfied() {
+        int i = Math.max(0, Math.min(wizStep, WIZ_NAMES.length - 1));
+        long dur = (SystemClock.elapsedRealtimeNanos() - wizStepStartMono) / 1000000L;
+        boolean gyroOk = (gyroSensor == null) || (wizRotDeg >= WIZ_MIN_ROT[i]);
+        return dur >= WIZ_MIN_DUR[i] && gyroOk;
+    }
+
+    private void startWizardTick() {
+        stopWizardTick();
+        wizHandler = new Handler(Looper.getMainLooper());
+        wizTick = new Runnable() { @Override public void run() {
+            if (!recording || !wizardOn) return;
+            try { updateWizardUi(); } catch (Exception ignore) {}
+            if (wizHandler != null) wizHandler.postDelayed(this, 250);
+        } };
+        wizHandler.postDelayed(wizTick, 250);
+    }
+
+    private void stopWizardTick() {
+        try { if (wizHandler != null && wizTick != null) wizHandler.removeCallbacks(wizTick); } catch (Exception ignore) {}
+        wizHandler = null; wizTick = null;
+    }
+
+    private void updateWizardUi() {
+        if (!wizardOn || !recording) return;
+        int i = Math.max(0, Math.min(wizStep, WIZ_NAMES.length - 1));
+        int n = WIZ_NAMES.length;
+        long dur = (SystemClock.elapsedRealtimeNanos() - wizStepStartMono) / 1000000L;
+        boolean ok = stepSatisfied();
+        String s = "第 " + (i + 1) + "/" + n + " 面：" + WIZ_NAMES[i] + "
+" + WIZ_TIPS[i] + "
+已录 " + String.format(Locale.US, "%.1f", dur / 1000.0) + "s / 需 " + (WIZ_MIN_DUR[i] / 1000) + "s" + (gyroSensor == null ? "（无陀螺仪，按时间判定）" : ("；转动 " + Math.round(wizRotDeg) + "° / 需 " + WIZ_MIN_ROT[i] + "°")) + (ok ? "
+✅ 本面已完成，可进入下一面" : "");
+        statusView.setText(s);
+        recBtn.setEnabled(ok);
+        recBtn.setText(i >= n - 1 ? "完成并生成 .tkcap" : "下一面 →");
+    }
+
+    private void advanceWizard() {
+        int i = Math.max(0, Math.min(wizStep, WIZ_NAMES.length - 1));
+        long now = SystemClock.elapsedRealtimeNanos();
+        wizStepStart[i] = wizStepStartMono; wizStepEnd[i] = now; wizStepRot[i] = wizRotDeg; wizStepDone[i] = true;
+        if (i >= WIZ_NAMES.length - 1) {
+            stopWizardTick();
+            stopRecordingAndBuild();
+            return;
+        }
+        wizStep = i + 1;
+        wizStepStartMono = SystemClock.elapsedRealtimeNanos(); wizRotDeg = 0.0; wizLastGyroT = 0.0;
+        recBtn.setEnabled(false);
+        updateWizardUi();
     }
 
     private void startRecording() {
@@ -240,8 +331,16 @@ public class ReconCaptureActivity extends Activity implements SurfaceHolder.Call
             recStartUtc = System.currentTimeMillis();
             recStartMono = SystemClock.elapsedRealtimeNanos();
             startSensors();
-            recBtn.setText("停止并生成 .tkcap");
-            statusView.setText("正在录制… 慢速移动并保持画面重叠（最长约 3 分钟）");
+            if (wizardOn) {
+                wizStep = 0; wizStepStartMono = SystemClock.elapsedRealtimeNanos(); wizRotDeg = 0.0; wizLastGyroT = 0.0;
+                for (int i = 0; i < WIZ_NAMES.length; i++) { wizStepStart[i] = 0L; wizStepEnd[i] = 0L; wizStepRot[i] = 0.0; wizStepDone[i] = false; }
+                recBtn.setEnabled(false);
+                startWizardTick();
+                updateWizardUi();
+            } else {
+                recBtn.setText("停止并生成 .tkcap");
+                statusView.setText("正在录制… 慢速移动并保持画面重叠（最长约 3 分钟）");
+            }
         } catch (Exception e) {
             recording = false;
             try { if (recorder != null) { recorder.release(); recorder = null; } } catch (Exception ignore) {}
@@ -270,6 +369,7 @@ public class ReconCaptureActivity extends Activity implements SurfaceHolder.Call
     }
 
     private void abortRecording() {
+        stopWizardTick();
         stopSensors();
         try { if (recorder != null) { recorder.stop(); } } catch (Exception ignore) {}
         try { if (recorder != null) { recorder.release(); recorder = null; } } catch (Exception ignore) {}
@@ -278,6 +378,7 @@ public class ReconCaptureActivity extends Activity implements SurfaceHolder.Call
     }
 
     private void stopRecordingAndBuild() {
+        stopWizardTick();
         stopSensors();
         long durMs = Math.max(0L, (SystemClock.elapsedRealtimeNanos() - recStartMono) / 1000000L);
         try {
@@ -403,6 +504,21 @@ public class ReconCaptureActivity extends Activity implements SurfaceHolder.Call
         cap.put("checklist", ck);
         JSONObject tb = new JSONObject(); tb.put("monotonicClock", "elapsedRealtimeNanos"); tb.put("utcOffsetRecorded", true); tb.put("startUtcMs", recStartUtc); tb.put("startMonoNs", recStartMono);
         cap.put("timebase", tb);
+        if (wizardOn) {
+            JSONObject gd = new JSONObject();
+            gd.put("wizard", "room_faces_v1");
+            gd.put("totalSteps", WIZ_NAMES.length);
+            JSONArray arr = new JSONArray();
+            for (int i = 0; i < WIZ_NAMES.length; i++) {
+                JSONObject st = new JSONObject();
+                st.put("index", i + 1); st.put("name", WIZ_NAMES[i]);
+                st.put("durationMs", Math.max(0L, wizStepEnd[i] - wizStepStart[i]));
+                st.put("rotationDeg", Math.round(wizStepRot[i])); st.put("completed", wizStepDone[i]);
+                arr.put(st);
+            }
+            gd.put("steps", arr);
+            cap.put("guide", gd);
+        }
         cap.put("notes", notes);
         File capFile = new File(base, "capture.json");
         String capText = cap.toString(2);
@@ -465,6 +581,7 @@ public class ReconCaptureActivity extends Activity implements SurfaceHolder.Call
     }
 
     @Override protected void onDestroy() {
+        stopWizardTick();
         try { stopSensors(); } catch (Exception ignore) {}
         releaseCamera();
         super.onDestroy();

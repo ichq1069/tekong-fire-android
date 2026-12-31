@@ -1,9 +1,10 @@
-# 特控火调勘查通 · 安卓版 v1.6.0
+# 特控火调勘查通 · 安卓版 v1.7.0
 
 与电脑端「特控火调勘查通」v3.1.x 同一局域网互通（协议兼容 PC 端 `lan_share.py`：HTTP 48765 / UDP 48766 / 版本乐观锁）。
 
 ## 功能
 
+- **拍摄向导（v1.7.0 新增）**：3D 采集支持「按面逐步引导」向导（默认开启）：起点定位 → 左墙/左侧 → 正前方（含门窗） → 右墙/右侧 → 地面与脚下 → 桌面与物品 → 回到起点对齐，共 7 步；每一步显示指引文字、已录时长与陀螺仪累计转动角度，须同时达到该面最小时长与转动角度（如左墙 ≥ 7 秒且转动 ≥ 60°）才解锁「下一面 →」按钮，全部完成才可「完成并生成 .tkcap」；分步记录写入 capture.json 的 `guide`（wizard=room_faces_v1，steps[] 含时长/转角/完成标志）。
 - **3D 采集（v1.6.0 MVP）**：项目页新增「3D采集」标签：填写场次 / 房间、比例标尺长度（mm，可留空）与备注，进入原生采集页（前置预览 + `MediaRecorder` 录制 1280×720 H.264 视频，最长约 3 分钟；录制期间用 `SensorManager` 采集加速度计 + 陀螺仪写入 CSV；从 `CameraCharacteristics` 读焦距/传感器尺寸估算相机内参；标尺长度写 `markers/scale.json`），结束后在手机上打包标准 `.tkcap`（根目录 `capture.json` + `video/main.mp4` + `sensor/accel.csv` / `gyro.csv` + `camera/intrinsics.json` + `markers/scale.json` + `SHA256SUMS.txt`），可「保存 .tkcap 到手机」再导入电脑端「3D复原」（轻量引擎：COLMAP 位姿 + 稠密 + Poisson 网格，示意级）。
 - **现场视频（v1.5.0 新增）**：项目页新增「视频」标签，可「拍摄视频」（系统相机录像，时长上限约 30 秒）或「从相册选择视频」（mp4 / mov / webm / 3gp / mkv），单条 ≤ 20MB，保存在项目 `appMeta.mobile.videos`（字段与电脑端解析对齐：`id/name/mime/size/durMs/width/height/addedAt/caption/dataUrl`，另存缩略图 `thumb` 仅供本机显示）；可播放预览、填写说明、删除。视频随 `.fsp` 与局域网共享回传电脑端后，自动写入素材库并同步到项目 `videos` 目录（电脑端「项目视频」），可直接用于电脑端 v3.3.4 的视频分析与声音分析（声音分析需要视频带音轨）；视频只保存在项目内，不写入手机相册。记录报告 HTML 附「现场视频」清单。
 - **项目管理**：本地 SQLite 保存；新建、打开、重命名、删除；导入 / 导出 PC 兼容的 `.fsp` 项目文件。
